@@ -1436,6 +1436,48 @@ address truncated to bits 8..3 so the memory aliases every 512 bytes, an unimple
 advancing as a no-op, and `x0` reading zero. Each is pinned against a written-out expectation,
 for the reason `Port.wires` and `Port.signals` are.
 
+### Reaching past veir to the Sail model
+
+Both RISC-V results are stated against `../veir`'s `Veir/Data/RISCV`, which *documents* itself as
+equivalent to the authoritative Sail model without that equivalence being checked here.
+`scripts/sailgen.sh` closes the gap by generating Lean from sail-riscv itself, so a theorem can
+cite the specification rather than a transcription of it. Nothing depends on the result yet.
+
+Facts the script's header records at length and that are worth knowing before running it:
+
+- **It takes about six minutes and produces 3.4 MB**, 104 files and roughly 72,000 lines, which
+  is why the output is regenerated rather than committed and `external/` is in `.gitignore`.
+  `scripts/firrtl.sh` commits firtool's 49 lines for the opposite reason, and the two are not in
+  tension -- the argument for committing a build product is about keeping `lake test` free of an
+  external install, and it stops paying at three orders of magnitude.
+- **3.4 MB is the floor**, not a first attempt. Sail modules are atomic and `I_insts` requires
+  `sys`, since an execute clause can trap, so the CSR file comes along whatever is selected. Of
+  the 22,251 lines in the file named `Vmem.lean`, 739 are virtual memory and 20,510 are
+  `read_CSR`/`write_CSR` -- about 10,570 of those being six RV32-only clauses, each carrying a
+  duplicated copy of the rest of the match because Sail's pattern-match compiler duplicates the
+  fallthrough of a guarded clause and `xlen == 32` is never folded. `sail --Oconstant-fold` is
+  the untried lever on that 15%.
+- **The pin is 92079109 (2026-10-06), not HEAD**, because Lean generation fails at HEAD on
+  `Sdtrig`'s `written_trigger_index` register type and no module subset avoids it.
+- **Two modifications are applied, and one more is needed but not applied.** The toolchain pin
+  and 974 escapes of `assert`, which Lean 4.35 made a keyword -- the same hazard this file
+  records for `mem` and `reg`, met in Lean's own token table. The third is a one-line fix in
+  lean-sail, left to Lake because lean-sail is fetched rather than vendored.
+- **The generated Lean is BSD 2-clause, not this repository's licence**, being a derivative of
+  the sail-riscv model. The script copies upstream's `LICENCE` and writes a `PROVENANCE.md`
+  beside the output so the notice travels with the directory. **Do not put the CircuitHdl file
+  header on anything under `external/`.**
+- **lean-sail states no licence at all** -- no `LICENSE` on the `v6` tag or the default branch,
+  and the one licence header in the repository names a file that does not exist. Lake fetching it
+  to build is a build-time dependency; vendoring it is redistribution, and should wait.
+
+The definitions are tractable proof targets, which was checked rather than assumed. One `unfold`
+of the Sail wrappers leaves a `BitVec` goal, after two normalisations that every arm will need:
+collapsing the `if decide (xlen = 32) then 5 else 6` that `log2_xlen` leaves unreduced, and
+undoing the `Int.ofNat … |>.toNat` round trip `toNatInt` introduces. Without them `bv_decide`
+abstracts the shift amount as an opaque variable and reports a spurious counterexample -- the
+`BitVec.ofNatClamp` trap recorded above, reached by a different route.
+
 ## Conventions
 
 - **A filename matches the primary data structure in it.** `AbstractFifoModel.lean` defines
@@ -1478,6 +1520,10 @@ for the reason `Port.wires` and `Port.signals` are.
   `LICENSE` is Apache 2.0 with LLVM Exceptions, the same licence `../veir` carries, which is what
   lets the two sit together. Markdown wraps the same five lines in `<!-- -->`; `.fir` uses `;`,
   `.sv` and `.json` use `//`, everything else `#`.
+
+  **Nothing under `external/` gets the header**, and the directory is in `.gitignore` anyway:
+  it holds generated third-party source under a different licence, which `scripts/sailgen.sh`
+  documents where it writes it.
 
   **The committed `.mlir` files deliberately have none.** They are `firtool` and `circt-verilog`
   output, and `scripts/firrtl.sh` diffs them against a fresh run, so a header would be erased by
