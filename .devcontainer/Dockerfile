@@ -29,6 +29,12 @@ FROM ubuntu:24.04
 ARG CIRCT_VERSION=firtool-1.164.0
 ARG CIRCT_PREFIX=/opt/circt
 
+# The Sail compiler, for generating a Lean model of the RISC-V ISA from `../sail-riscv`. **0.20.3
+# is not a preference either**: `sail-riscv/cmake/sail_required_version.txt` names it, and its
+# CMake refuses to configure against anything else.
+ARG SAIL_VERSION=0.20.3
+ARG SAIL_PREFIX=/opt/sail
+
 ENV DEBIAN_FRONTEND=noninteractive
 
 # Three groups, and they are here for different reasons:
@@ -70,6 +76,27 @@ RUN mkdir -p ${CIRCT_PREFIX} && \
       | tar -xz -C ${CIRCT_PREFIX} && \
     test -x ${CIRCT_PREFIX}/${CIRCT_VERSION}/bin/circt-verilog
 
+# Sail ships a prebuilt Linux binary, which is why no OCaml toolchain appears anywhere in this
+# file: building Sail from source would mean opam, a compiler switch and its dependency tree, for
+# a tool used by one script. Two details about the tarball matter, and both are reasons to install
+# it whole rather than lift the binary out:
+#
+#   - `sail --dir` resolves its library relatively, as `bin/../share/sail`. That directory holds
+#     the Sail prelude every model compiles against, and `sail-riscv`'s CMake reads it from exactly
+#     that command. A loose `bin/sail` reports a path that does not exist and fails at the first
+#     `$include`.
+#   - it carries its own `bin/z3`. Sail uses Z3 to discharge the constraints in its dependent
+#     types, so this is on the path of every generation, and it is *not* the `libz3-dev` installed
+#     above for `circt-lec`. The two are unrelated and both are wanted.
+#
+# The asset lives under a separate `-binary` tag -- `0.20.3-binary`, not `0.20.3`, which carries
+# only the OCaml source `.tbz`.
+RUN mkdir -p ${SAIL_PREFIX} && \
+    curl -fsSL \
+      https://github.com/rems-project/sail/releases/download/${SAIL_VERSION}-binary/sail-Linux-x86_64.tar.gz \
+      | tar -xz -C ${SAIL_PREFIX} && \
+    test -x ${SAIL_PREFIX}/sail/bin/sail
+
 # `scripts/arccheck.sh` and `scripts/firrtl.sh` both read `CIRCT_BIN`, defaulting to the host's
 # 1.113.0 install. Setting it here is the whole of what those scripts need to run unmodified --
 # deliberately set *only* here, derived from the ARG, so a version bump is one edit rather than
@@ -77,11 +104,16 @@ RUN mkdir -p ${CIRCT_PREFIX} && \
 ENV CIRCT_BIN=${CIRCT_PREFIX}/${CIRCT_VERSION}/bin
 ENV Z3_LIB=/usr/lib/x86_64-linux-gnu/libz3.so
 
+# `SAIL_BIN` is the same arrangement for Sail: one place, derived from the ARG. `sail-riscv`'s
+# CMake finds the compiler with `find_program(SAIL_BIN "sail")`, so the directory is on `PATH`
+# below as well rather than only here.
+ENV SAIL_BIN=${SAIL_PREFIX}/sail/bin
+
 # elan goes first so `lean`/`lake` resolve to its shims. CIRCT goes *last*, which is the point:
 # its bin/ carries a full LLVM (`opt`, `llc`, `count`, `not`, `dsymutil`, `llvm-ar`), and putting
 # that ahead of /usr/bin would shadow host tools for anyone building CIRCT from source in here.
 ENV ELAN_HOME=/opt/elan
-ENV PATH=${ELAN_HOME}/bin:${PATH}:${CIRCT_PREFIX}/${CIRCT_VERSION}/bin
+ENV PATH=${ELAN_HOME}/bin:${SAIL_PREFIX}/sail/bin:${PATH}:${CIRCT_PREFIX}/${CIRCT_VERSION}/bin
 
 # `--default-toolchain none` is the reason this image does not name a Lean version. The pin lives
 # in the repository's `lean-toolchain`, which is not in the build context and should not be baked
@@ -107,6 +139,9 @@ RUN set -eux; \
     test -x "${CIRCT_BIN}/circt-lec"; \
     test -x "${CIRCT_BIN}/circt-bmc"; \
     test -f "${Z3_LIB}"; \
+    sail --version; \
+    test -d "$(sail --dir)"; \
+    test -x "${SAIL_BIN}/z3"; \
     elan --version; \
     command -v lake; \
     cmake --version | head -1; \

@@ -44,6 +44,18 @@ libstdc++ from GCC 14 and clears both.
   it is also past the glibc boundary -- those two facts are the same boundary, which is the whole
   argument for the container. It brings `firtool`, `arcilator`, `circt-opt`, `circt-lec`,
   `circt-bmc`, `circt-translate` and `mlir-opt` with it.
+- **Sail 0.20.3**, the `rems-project/sail` prebuilt Linux binary, unpacked whole at
+  `/opt/sail/sail`. It generates a Lean model of the RISC-V ISA from the `../sail-riscv`
+  checkout, which is what would let a theorem be stated against the *authoritative* spec rather
+  than against a transcription of it. The version is not a preference:
+  `sail-riscv/cmake/sail_required_version.txt` names 0.20.3 and its CMake refuses anything else.
+  Installed whole for two reasons -- `sail --dir` resolves its prelude relatively as
+  `bin/../share/sail`, and the tarball carries its own `bin/z3`, which Sail uses to discharge the
+  constraints in its dependent types and which is unrelated to the `libz3-dev` above.
+
+  Unlike CIRCT, Sail does **not** need the container: the binary runs on the 22.04 build host
+  unchanged. It is here so the toolchain is pinned and reproducible rather than downloaded into
+  `/tmp` by whoever needs it next.
 - **elan**, with *no* default toolchain. See below.
 - **A C/C++ toolchain**: `build-essential`, `cmake`, `ninja-build`, `clang`, `lld`, `ccache`,
   `python3`, `git`, `curl`. Nothing in the Lean build needs these; they are there so CIRCT and
@@ -127,45 +139,39 @@ delete it. So the image creates a `vscode` user and `updateRemoteUserUID` remaps
 uid/gid at container start. The Dockerfile first removes noble's stock `ubuntu` account, which
 occupies uid/gid 1000 and would otherwise collide with the group half of that remap.
 
-## Verification status -- read this
+## Verification status
 
-In the spirit of "Verify, do not assert": **the image has not been built.** Docker is installed on
-this host but the daemon is unreachable from the user account, so the claim that these files
-produce a working container is a claim and not a result.
+**The image builds, and the build is the check.** Docker was unreachable from this account when
+these files were written -- the socket is `root:root` mode 660, `sudo` wants a password, and
+rootless Docker was unavailable for want of `newuidmap` and an `/etc/subuid` entry -- so this
+section used to record a claim rather than a result. That is no longer the case.
 
 ```
 $ docker build -f .devcontainer/Dockerfile -t circuithdl-dev .devcontainer
-ERROR: permission denied while trying to connect to the Docker daemon socket at
-unix:///var/run/docker.sock: Head "http://%2Fvar%2Frun%2Fdocker.sock/_ping":
-dial unix /var/run/docker.sock: connect: permission denied
+...
+#11 naming to docker.io/library/circuithdl-dev done
+real  2m15.664s
 ```
 
-`devcontainer build` fails the same way. The socket is `root:root` mode 660 -- membership of the
-`docker` group (gid 10519) does not help, because the socket's group is `root` -- `sudo` requires
-a password, and rootless Docker is not available either: there is no `newuidmap`/`newgidmap` and
-no `/etc/subuid` entry for the account, so no uid range can be mapped.
+Every line of the self-check layer passed: `circt-verilog --version`, `firtool --version`,
+`sail --version` (0.20.3), `test -d "$(sail --dir)"`, the bundled `sail/bin/z3`, `elan --version`
+(4.4.0), `command -v lake`, `cmake --version` (3.28.3), `ninja --version` (1.11.1), and the
+`arcilator`, `circt-opt`, `circt-lec`, `circt-bmc` and `libz3.so` tests. Running the image
+afterwards gives `whoami` as `vscode`, with `CIRCT_BIN` and `SAIL_BIN` set as intended.
 
-What *was* checked without a daemon, by measurement rather than assumption:
+One expectation recorded here before the first build was wrong: `circt-verilog --version` reports
+`LLVM version 24.0.0git` and `CIRCT firtool-1.164.0`, and names **no slang version** at all. The
+note to expect "slang 11.0.0" came from reading the release rather than running the binary.
 
-- the release asset exists and is 143,219,539 bytes;
-- it unpacks to a single top-level `firtool-1.164.0/` containing `bin/`, `lib/`, `include/`, and
-  `bin/circt-verilog` is present (full `tar tz` listing, 8420 entries);
-- the glibc and libstdc++ requirements in the table above, by `readelf` on the extracted
-  `circt-verilog`, `firtool` and `libCIRCTImportVerilog.so`;
-- Z3 is absent from the tarball, and noble's `libz3-dev` provides
-  `/usr/lib/x86_64-linux-gnu/libz3.so`;
-- every apt package named exists in noble;
-- `elan-init.sh` is reachable and accepts `-y --no-modify-path --default-toolchain none`;
-- `devcontainer.json` parses, and the `${localWorkspaceFolder}` substitutions are well formed.
+What remains unrun inside the container: `lake test` with `../veir` mounted, and
+`scripts/arccheck.sh` and `scripts/firrtl.sh` finding their binaries through `CIRCT_BIN`. Those
+need the workspace mounts rather than the image alone.
 
-Because the build could not be run, the `Dockerfile`'s **last layer is a self-check rather than a
-comment**: it runs `circt-verilog --version`, `firtool --version`, `elan --version`, `cmake
+The `Dockerfile`'s **last layer is a self-check rather than a comment**: it runs
+`circt-verilog --version`, `firtool --version`, `sail --version`, `elan --version`, `cmake
 --version`, `ninja --version`, resolves `lake`, and tests for `arcilator`, `circt-opt`,
-`circt-lec`, `circt-bmc` and `libz3.so`. Every one of those is a thing this container exists to
-provide, so a release that moves its layout or an elan that ignores `ELAN_HOME` fails
-`docker build` loudly instead of producing an image that looks fine until the backend is run.
+`circt-lec`, `circt-bmc`, `libz3.so`, Sail's library directory and its bundled `z3`. Every one of
+those is a thing this container exists to provide, so a release that moves its layout or an elan
+that ignores `ELAN_HOME` fails `docker build` loudly instead of producing an image that looks
+fine until the backend is run.
 
-When someone with daemon access first builds this, the things to confirm are that
-`circt-verilog --version` reports a slang version (expected: slang 11.0.0), that `lake test`
-passes with `../veir` mounted, and that `scripts/arccheck.sh` and `scripts/firrtl.sh` find their
-binaries through `CIRCT_BIN`.
