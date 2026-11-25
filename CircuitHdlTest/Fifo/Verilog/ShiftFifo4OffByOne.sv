@@ -1,3 +1,9 @@
+// This file is licensed under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+// (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
+
 // `ShiftFifo4.sv` with one token changed: `widx` corrects for the wrong handshake, subtracting
 // the write that is landing instead of the read that is shifting every slot down. A word accepted
 // on a cycle that also hands one out therefore lands one slot too low, and a word accepted into an

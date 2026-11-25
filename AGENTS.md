@@ -1,3 +1,11 @@
+<!--
+This file is licensed under the Apache License v2.0 with LLVM Exceptions.
+See https://llvm.org/LICENSE.txt for license information.
+SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+(c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
+-->
+
 # AGENTS.md — CircuitHdl
 
 Working notes for agents. `README.md` explains the language; this file is the things that cost
@@ -1456,6 +1464,26 @@ for the reason `Port.wires` and `Port.signals` are.
 - Doc comments carry the *reasoning*, not a restatement of the signature. Where something is
   approximate, lossy, or unproved, the comment says so at the point it happens. Match that; a
   terse comment is a worse fit here than a long one.
+- **Every source file opens with the AMD licence header**, in that file's comment syntax, above
+  everything else except a shebang:
+
+  ```
+  -- This file is licensed under the Apache License v2.0 with LLVM Exceptions.
+  -- See https://llvm.org/LICENSE.txt for license information.
+  -- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+  --
+  -- (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
+  ```
+
+  `LICENSE` is Apache 2.0 with LLVM Exceptions, the same licence `../veir` carries, which is what
+  lets the two sit together. Markdown wraps the same five lines in `<!-- -->`; `.fir` uses `;`,
+  `.sv` and `.json` use `//`, everything else `#`.
+
+  **The committed `.mlir` files deliberately have none.** They are `firtool` and `circt-verilog`
+  output, and `scripts/firrtl.sh` diffs them against a fresh run, so a header would be erased by
+  the next regeneration and reported as drift. A header on the `.fir` and `.sv` *sources* is safe
+  only because `--strip-debug-info` removes the locations that would otherwise shift with it --
+  checked by re-running `scripts/firrtl.sh`, not assumed.
 
 ## Verify, do not assert
 

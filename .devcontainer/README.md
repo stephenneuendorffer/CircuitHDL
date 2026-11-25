@@ -1,3 +1,11 @@
+<!--
+This file is licensed under the Apache License v2.0 with LLVM Exceptions.
+See https://llvm.org/LICENSE.txt for license information.
+SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+(c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
+-->
+
 # The CircuitHdl devcontainer
 
 A container in which the official upstream CIRCT binaries load, which the build host cannot do.
