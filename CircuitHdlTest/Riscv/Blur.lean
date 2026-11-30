@@ -8,6 +8,7 @@ import CircuitHdl
 import CircuitHdlTest.FifoHarness
 import CircuitHdlTest.Riscv.Model
 import CircuitHdlTest.Riscv.Programs
+import CircuitHdlTest.Riscv.BlurVeirProgram
 
 /-!
 The 3x3 blur as an RV64I program, on the five-stage core, against the dedicated datapath.
@@ -375,5 +376,82 @@ centre2: ok
 -/
 #guard_msgs in
 #eval IO.println controlReport
+
+/-! ## The same blur, compiled rather than written
+
+`CircuitHdlTest/Riscv/BlurVeirProgram.lean` is the same computation compiled to RV64I by VeIR's
+own backend -- `veir-opt -p=riscv` for instruction selection, LLVM's allocator for registers --
+from the LLVM-dialect MLIR `scripts/genblur.py` emits. `scripts/veirblur.sh` regenerates it and
+documents the chain.
+
+**What is third-party here is the compilation, not the algorithm.** The loop nest, the nine taps
+and the clamping are ours either way; what the backend supplies is instruction selection,
+register allocation and scheduling. So this stands to the hand-written program as
+`CircuitHdlTest/Fifo/Firrtl.lean` stands to the `module!` designs, and it is worth being precise
+about that rather than claiming an independent description of a blur.
+
+What it does buy, and the reason it is worth the two files:
+
+- **The core runs words it was not written alongside.** Every other program the core has
+  executed was encoded by `CircuitHdlTest/Riscv/Programs.lean`, whose encoders and the core's
+  decoder were written together and could agree on a shared mistake. These came out of LLVM's
+  assembler instead. Within this comparison they also reach `sub`, register-register `xor`,
+  `bltu` and an actual `jal`/`jalr` call and return, none of which the hand-written program
+  uses -- but the seven programs in `Riscv/Programs.lean` do, so that is coverage of *this
+  comparison* and not of the core.
+- **A second answer to "what does this cost".** Two independent attempts at the same program in
+  the same instruction set land within 1.5% of each other, which is what says the figure is a
+  property of the problem and the ISA rather than of either attempt.
+
+### What the backend would not give
+
+`llvm.select` lowers to `CZERO_EQZ`, from the Zicond extension, and there is no flag selecting
+the target features. The generator therefore writes its clamps as `llvm.zext` of an `icmp`, which
+the backend turns into `xor`/`sltiu` -- plain RV64I, and incidentally the same idiom the
+hand-written program uses. Had it not had a branchless spelling available the comparison would be
+between two different clamp strategies rather than two codegens.
+-/
+
+private def veirReport : String :=
+  let want := blurImg.blurred.pixels
+  let core := riscvPipelined.fastSim
+  let run := fun n => (blurOnCore core veirBlurProgram (blurMem blurImg) n).map (blurOut blurImg)
+  -- Bound so that it reads as one run, not to save one: hoisting these measured 14.89 s against
+  -- 14.95 s inlined, which is inside the noise. The evaluator already shares the duplicate.
+  let full := run 2835
+  let short := run 2834
+  String.intercalate "\n"
+    [ -- The compiled program is a blur, on the model alone.
+      line "veir-program" (blurOut blurImg (blurOnModel veirBlurProgram (blurMem blurImg) 2700).mem)
+        want
+      -- …and the core executes it. Same frame, same expected pixels as the hand-written program
+      -- two reports up, so the two are compared through one image rather than two.
+    , line "veir-core" full (some want)
+      -- Exact, pinned from both sides for the reason the hand-written program's count is:
+      -- complete at 2835 ticks and not complete at 2834.
+    , line "veir-cycles" (full == some want, short == some want) (true, false)
+      -- The two programs' cost, side by side. 155 static words against 150 -- VeIR's carries a
+      -- four-instruction prologue the hand-written one does not need, so the `blur` function
+      -- itself is 150 either way, which is a coincidence rather than a result. The dynamic
+      -- figures are the comparison: 2608 instructions in 2835 cycles against 2645 in 2860, so
+      -- the compiler is 1.4% ahead on instructions and 0.9% on cycles.
+    , line "veir-size"
+        (veirBlurProgram.length, blurInstrs veirBlurProgram (blurMem blurImg) 4000)
+        (155, some 2608)
+      -- Both retire at a shade over nine instructions every ten cycles, which is the same
+      -- machine doing the same kind of work rather than two different schedules.
+    , line "veir-vs-hand"
+        ((blurProgram 5 4).length, blurInstrs (blurProgram 5 4) (blurMem blurImg) 4000)
+        (150, some 2645) ]
+
+/--
+info: veir-program: ok
+veir-core: ok
+veir-cycles: ok
+veir-size: ok
+veir-vs-hand: ok
+-/
+#guard_msgs in
+#eval IO.println veirReport
 
 end CircuitHdl

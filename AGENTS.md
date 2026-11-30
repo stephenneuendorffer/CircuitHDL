@@ -1802,24 +1802,76 @@ so nothing depends on an instruction count written by hand.
   gave 2645. The cycle figure is pinned from both sides instead -- complete at 2860, not
   complete at 2859 -- which is what makes it a measurement rather than a restatement.
 
+### The same program again, compiled rather than written
+
+`scripts/veirblur.sh` puts the same blur through **VeIR's own RISC-V backend** --
+`veir-opt -p=riscv` for instruction selection, LLVM's allocator for registers -- from the
+LLVM-dialect MLIR `scripts/genblur.py` emits, and writes the words into
+`CircuitHdlTest/Riscv/BlurVeirProgram.lean`. That file is a committed build product for the
+reason the FIRRTL `.mlir` files are: neither VeIR's compiler binaries nor LLVM 15 can be assumed
+present, and `lake test` has to work against a bare toolchain. It can therefore go stale; run
+the script after touching the generator. Not part of `lake test`, same reason as `arccheck.sh`.
+
+**What is third-party is the compilation, not the algorithm.** The loop nest, the nine taps and
+the clamping are ours either way. This stands to the hand-written program as
+`CircuitHdlTest/Fifo/Firrtl.lean` stands to the `module!` designs, and overclaiming it as an
+independent description of a blur would be wrong.
+
+What it does buy is two things. The core runs instruction words **LLVM's assembler emitted**
+rather than `CircuitHdlTest/Riscv/Programs.lean`'s encoders, which were written alongside the
+decoder they drive and could agree with it on a mistake; this is the only program here not
+encoded by them. Within the blur comparison it also reaches `sub`, register-register `xor`,
+`bltu` and a real `jal`/`jalr` call and return, none of which the hand-written program uses --
+though the seven programs in `Riscv/Programs.lean` do, so that is coverage of this comparison
+rather than of the core. And it is a second, independent answer to "what does this cost":
+
+| | hand-written | VeIR-generated |
+|---|---|---|
+| static words | 150 | 155 (a 4-word prologue, the same 150, a halt) |
+| retired instructions | 2645 | **2608** |
+| cycles on `riscvPipelined` | 2860 | **2835** |
+
+Two attempts at one program in one instruction set, landing **within 1.5%** -- which is what
+says the hundredfold gap against the datapath is a property of the problem and the ISA rather
+than of either attempt. Both retire at a shade over nine instructions every ten cycles.
+
+Three things about the backend cost time, each recorded at length in `scripts/veirblur.sh`:
+
+- **`llvm.select` lowers to `CZERO_EQZ`**, which is the Zicond extension, and no flag selects
+  the target features. LLVM 15 does not know the instruction and RV64I does not have it. The
+  generator writes its four clamps as `llvm.zext` of an `icmp` instead, which the backend turns
+  into `xor`/`sltiu`. Had no branchless spelling been available the comparison would have been
+  between two clamp *strategies* rather than two codegens.
+- **`-p=riscv` stops before register allocation**, so LLVM's `llc` finishes the job over eight
+  explicitly named passes. llvm-15 spells several of them differently from later releases.
+- **Block argument names must be unique module-wide**, not merely per block.
+
+`Tools/vcc`'s C front end is not reachable here -- it wants `mlir-translate` and `mlir-opt`,
+neither installed -- which is why the input is generated MLIR rather than C.
+
 ### Cost, and the import floor underneath it
 
-**12.9 s** serially on an otherwise idle core, repeats agreeing to 0.5% -- of which **12.2 s is
+**14.9 s** serially on an otherwise idle core, repeats agreeing to 0.5% -- of which **12.2 s is
 import**, measured by timing a file whose entire content is `import CircuitHdlTest.Riscv.Blur`.
-So the module's own elaboration is **0.7 s**: three `fastSim` runs, and one 2860-tick run of
-`riscvPipelined` measures 0.81 s directly, against 34 ms for a model run and 56 ms for
-`VeirBridge.of` the core.
+So the module's own elaboration is **2.7 s**, and the compiled program added **2.0 s** of that:
+baseline 12.86 s against 14.89 s, two runs each side.
 
 **A per-module figure below about 12 s here has lost the imports.** Every module importing
 `CircuitHdl` and VeIR pays that floor in its own process, which the siblings bear out at 12.8 s,
-21.5 s and 26.3 s; a draft of this section claimed 1.9 s for the module, which is the module's
-work with the floor dropped and is not a figure the serial method produces. It is the same error
-recorded two sections up for `CircuitHdlTest/Riscv.lean`'s "5.7 s". Quote a whole process, or
-quote the difference between two whole processes.
+21.5 s and 26.3 s. It is the same error recorded two sections up for
+`CircuitHdlTest/Riscv.lean`'s "5.7 s". Quote a whole process, or quote the difference between
+two whole processes.
 
-`Module.sim` would be some tens of seconds for the same work and buys nothing here, and the
-netlist is not run at all -- `CircuitHdlTest/Riscv/Pipelined.lean` already pins that the lowered
-core retires identically over seven programs.
+The work itself is four `fastSim` runs between the two programs, and one 2860-tick run of
+`riscvPipelined` measures **0.81 s** directly -- against 34 ms for a model run and 56 ms for
+`VeirBridge.of` the core. `Module.sim` would be some tens of seconds for the same work and buys
+nothing here, and the netlist is not run at all: `CircuitHdlTest/Riscv/Pipelined.lean` already
+pins that the lowered core retires identically over seven programs.
+
+**Binding the repeated run buys nothing, measured.** The full-length run is wanted twice, once
+for the pixels and once as the upper half of the cycle pin, and hoisting it into a `let` is
+14.89 s against 14.95 s inlined -- inside the noise. The binding is kept because it says there
+is one run, not because it saves one. Do not spend the experiment again.
 
 ## Conventions
 
