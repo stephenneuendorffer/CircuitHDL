@@ -119,6 +119,42 @@ private def familyReport : String :=
   let bad := memResults.countP (· == false)
   if bad == 0 then s!"sc-family: ok ({n} programs)" else s!"sc-family: {bad} of {n} fail"
 
+/-! ### Atomics
+
+The family above is loads and stores. `amocas.d` is a memory operation too, and a *harder* one
+for sequential consistency: its read and its write are one indivisible operation, so a core
+that let anything slip between them would violate the ordering in a way no plain load or store
+can. In the five-stage core it occupies MEM for two cycles, which is precisely an interval
+during which something could.
+
+So a second family, smaller because an atomic costs about six extra ticks: every sequence of
+three operations over one address, drawn from four kinds with a compare-and-swap among them.
+The comparand lives in `x5` and each swap writes the loaded word back there, so consecutive
+atomics are *dependent* -- the second compares against what the first loaded -- which is what
+exercises the comparand interlock rather than merely containing an atomic.
+-/
+
+private def casPrologue : List (BitVec 32) :=
+  [ addi 1 0 0x40, addi 3 0 11, addi 4 0 22, addi 5 0 11 ]
+
+private def casOpAt (slot : Nat) : Nat → BitVec 32
+  | 0 => sd 1 3 0                             -- A := 11
+  | 1 => sd 1 4 0                             -- A := 22
+  | 2 => amocas 5 4 1                         -- if [A] == x5 then A := 22; x5 := [A]
+  | _ => ld (BitVec.ofNat 5 (6 + slot)) 1 0   -- load A into a register of this slot's own
+
+private def casFamily (n : Nat) : List (List (BitVec 32)) :=
+  (choices n).map fun cs =>
+    casPrologue ++ (cs.zipIdx.map fun (c, k) => casOpAt k c)
+
+private def casResults : List Bool :=
+  (casFamily 3).map fun p => agreesWithModel riscvPipelined p 7 40
+
+private def casFamilyReport : String :=
+  let n := casResults.length
+  let bad := casResults.countP (· == false)
+  if bad == 0 then s!"cas-family: ok ({n} programs)" else s!"cas-family: {bad} of {n} fail"
+
 /-! ### The control, and what it says about the design
 
 A family that cannot fail establishes nothing, and **the five-stage core cannot be made to
@@ -159,10 +195,11 @@ private def controlReport : String :=
 
 /--
 info: sc-family: ok (256 programs)
+cas-family: ok (64 programs)
 stale=1: 0 of 64 fail
 stale=2: 14 of 64 fail
 -/
 #guard_msgs in
-#eval IO.println (familyReport ++ "\n" ++ controlReport)
+#eval IO.println (familyReport ++ "\n" ++ casFamilyReport ++ "\n" ++ controlReport)
 
 end CircuitHdl

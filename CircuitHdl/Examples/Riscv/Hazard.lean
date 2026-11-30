@@ -80,8 +80,8 @@ front of it.
 `fwdA` and `fwdB` select the EX operands -- 0 the latched register value, 1 EX/MEM, 2 MEM/WB --
 and `bypA`/`bypB` select the ID reads between the register file and the retiring write. -/
 module! riscvHazard #[]
-    (id_rs1 : 5, id_rs2 : 5,
-     de_rs1 : 5, de_rs2 : 5, de_rd : 5, de_valid : 1, de_isLoad : 1,
+    (id_rs1 : 5, id_rs2 : 5, id_rd : 5, id_isCas : 1,
+     de_rs1 : 5, de_rs2 : 5, de_rd : 5, de_valid : 1, de_we : 1, de_isLoad : 1,
      em_rd : 5, em_we : 1, em_valid : 1,
      mw_rd : 5, mw_we : 1, mw_valid : 1,
      ex_taken : 1)
@@ -89,8 +89,10 @@ module! riscvHazard #[]
   -- A stage carries a usable value when it holds a live instruction writing a register other
   -- than `x0`. Every match below is qualified by one of these two, so neither a bubble nor a
   -- discarded write to `x0` is ever a forwarding source.
+  wire deLive : 1;
   wire emLive : 1;
   wire mwLive : 1;
+  assign deLive = de_valid & de_we & (de_rd != 0);
   assign emLive = em_valid & em_we & (em_rd != 0);
   assign mwLive = mw_valid & mw_we & (mw_rd != 0);
 
@@ -117,7 +119,26 @@ module! riscvHazard #[]
   wire useB : 1;
   assign useA = de_rd == id_rs1;
   assign useB = de_rd == id_rs2;
-  assign stall = de_valid & de_isLoad & (de_rd != 0) & (useA | useB);
+  wire loadUse : 1;
+  assign loadUse = de_valid & de_isLoad & (de_rd != 0) & (useA | useB);
+
+  -- **The compare-and-swap comparand waits rather than being forwarded.** Zacas reads the
+  -- destination register for the value to compare against, so `rd` is a third source -- and
+  -- forwarding it would mean a third select, a third multiplexer at the EX operands and a
+  -- third dimension on the exhaustive check in `CircuitHdlTest/Riscv/Hazard.lean`. An atomic
+  -- is rare enough that waiting is the better trade, so a compare-and-swap in ID stalls until
+  -- nothing in flight writes its `rd`.
+  --
+  -- MEM/WB is included although `bypA`/`bypB` would cover an equivalent read of `rs1` or
+  -- `rs2`: covering it here too would need a `bypC`, and the cost of not having one is a
+  -- single extra cycle on an instruction that already takes two in MEM.
+  wire casWait : 1;
+  assign casWait = id_isCas & (id_rd != 0)
+                 & ( (deLive & (de_rd == id_rd))
+                   | (emLive & (em_rd == id_rd))
+                   | (mwLive & (mw_rd == id_rd)) );
+
+  assign stall = loadUse | casWait;
 
   -- A taken branch kills both instructions behind it.
   assign flushID = ex_taken;

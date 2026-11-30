@@ -95,7 +95,7 @@ the mesh's first switch closed exactly such a loop while simulating correctly on
 #guard riscvPipelined.settleOrder.unresolved = []
 #guard riscvPipelined.arrays = [(`x, [32], 64)]
 #guard riscvPipelined.mems = []
-#guard ((riscvPipelined.body.filter (!Process.isSequential ·)).flatMap Process.body).length = 92
+#guard ((riscvPipelined.body.filter (!Process.isSequential ·)).flatMap Process.body).length = 100
 
 -- The lowered pair, pinned for the mesh's reason: the numbers may move, but not silently.
 --
@@ -110,7 +110,7 @@ the mesh's first switch closed exactly such a loop while simulating correctly on
 -- buffer and the port and between `mw_val` and `drdata`. A memory latency is almost free in the
 -- core and expensive in the schedule, which is the usual shape and the reason to pipeline.
 #guard ((VeirBridge.of riscvPipelined).map (fun b => (b.info.regs.size, b.info.ops.size)))
-         = some (72, 795)
+         = some (77, 1003)
 
 -- The hazard unit stands alone as well, which is what lets `CircuitHdlTest/Riscv/Hazard.lean`
 -- check the policy without a datapath around it.
@@ -276,17 +276,15 @@ per stall and two per taken branch. -/
 private def budgets : List (String × Nat × Nat) :=
   [ ("arith", 22, 32), ("loop", 19, 44), ("jump", 5, 24),
     ("mem", 10, 24), ("branch", 13, 40),
-    ("loaduse", 8, 24), ("fwdpri", 6, 20) ]
+    ("loaduse", 8, 24), ("fwdpri", 6, 20),
+    ("cas", 10, 40), ("casalias", 10, 40) ]
 
-/-- Programs this core cannot run, and why. **This is a statement about the design, not about
-the test**: `amocas.d` is a read-modify-write whose comparison depends on the loaded word, and
-with a synchronous memory the word arrives in WB while the write port is driven from EX/MEM --
-there is no cycle in which the core both knows the result of the comparison and can present a
-write. Supporting it needs a multi-cycle MEM stage, a third register read for the comparand,
-and a third forwarding path to feed it. -/
+/-- Programs this core cannot run, and why. **Empty, and kept rather than deleted**: the
+guards below are what stop the shared list and this one drifting apart again, and an empty
+exclusion is the honest way to say that nothing is currently skipped. A program added to
+`CircuitHdlTest/Riscv/Programs.lean` must gain a budget or an entry here. -/
 private def excluded : List (String × String) :=
-  [ ("cas", "amocas.d: no multi-cycle MEM stage, so no atomics"),
-    ("casalias", "amocas.d: no multi-cycle MEM stage, so no atomics") ]
+  []
 
 private def runs : List (String × List (BitVec 32) × Nat × Nat) :=
   programs.filterMap fun (name, prog, _) =>
@@ -312,6 +310,8 @@ mem: ok
 branch: ok
 loaduse: ok
 fwdpri: ok
+cas: ok
+casalias: ok
 -/
 #guard_msgs in
 #eval IO.println (report riscvPipelined)
@@ -335,6 +335,8 @@ mem: ok
 branch: ok
 loaduse: ok
 fwdpri: ok
+cas: ok
+casalias: ok
 -/
 #guard_msgs in
 #eval IO.println (report pipeNet)
@@ -382,6 +384,8 @@ mem: 10 instrs in 14 ticks (trace 20)
 branch: 13 instrs in 23 ticks (trace 30)
 loaduse: 8 instrs in 14 ticks (trace 18)
 fwdpri: 6 instrs in 10 ticks (trace 16)
+cas: 10 instrs in 20 ticks (trace 30)
+casalias: 10 instrs in 21 ticks (trace 29)
 -/
 #guard_msgs in
 #eval IO.println timing
@@ -428,21 +432,28 @@ noFwdEX/loop: retire 18 pc 12 against 24
 noFwdEX/mem: retire 3 x3 0 against 90
 noFwdEX/loaduse: retire 3 x3 0 against 90
 noFwdEX/fwdpri: retire 2 x2 5 against 7
+noFwdEX/cas: retire 5 x3 0 against 90
+noFwdEX/casalias: retire 3 x1 0 against 64
 noFwdMEM/arith: retire 4 x5 305418240 against 305418233
 noFwdMEM/loop: retire 3 x1 0 against 1
 noFwdMEM/mem: retire 3 x3 0 against 90
 noFwdMEM/loaduse: retire 3 x3 0 against 90
 noFwdMEM/fwdpri: retire 3 x3 5 against 7
+noFwdMEM/cas: retire 5 x3 0 against 90
+noFwdMEM/casalias: retire 6 x3 0 against 123
 fwdPriority/fwdpri: retire 2 x2 5 against 7
 noBypass/arith: retire 3 x4 7 against 305418247
 noBypass/loop: retire 4 x2 1 against 2
 noBypass/mem: retire 3 x3 0 against 90
 noBypass/loaduse: retire 3 x3 0 against 90
 noBypass/fwdpri: retire 4 x1 6 against 8
+noBypass/cas: retire 8 x5 0 against 123
+noBypass/casalias: retire 6 x3 64 against 123
 noLoadUse/loaduse: retire 4 x4 65 against 91
 flushOne/loop: retire 6 pc 28 against 12
 flushOne/jump: retire 2 pc 8 against 12
 flushOne/branch: retire 5 pc 20 against 24
+noCasWait/cas: retire 9 x7 99 against 123
 -/
 #guard_msgs in
 #eval IO.println bentReport

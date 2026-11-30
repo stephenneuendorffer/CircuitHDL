@@ -120,6 +120,8 @@ module! riscvPipelinedWith #[(hz : Module)]
   reg de_isBr : 1;
   reg de_isLoad : 1;
   reg de_isStore : 1;
+  reg de_isCas : 1;
+  reg de_c : 64;
   reg de_we : 1;
 
   reg em_valid : 1;
@@ -128,6 +130,8 @@ module! riscvPipelinedWith #[(hz : Module)]
   reg em_we : 1;
   reg em_isLoad : 1;
   reg em_isStore : 1;
+  reg em_isCas : 1;
+  reg em_c : 64;
   reg em_isLink : 1;
   reg em_aluY : 64;
   reg em_link : 64;
@@ -139,6 +143,9 @@ module! riscvPipelinedWith #[(hz : Module)]
   reg mw_we : 1;
   reg mw_val : 64;
   reg mw_isLoad : 1;
+
+  -- Which half of a two-cycle atomic the MEM stage is in.
+  reg casPhase : 1;
 
   /- ### IF -/
 
@@ -192,6 +199,7 @@ module! riscvPipelinedWith #[(hz : Module)]
   wire isBr : 1;
   wire isLoad : 1;
   wire isStore : 1;
+  wire isCas : 1;
   assign isOp = opcode == 0x33;
   assign isOpImm = opcode == 0x13;
   assign isLui = opcode == 0x37;
@@ -201,6 +209,7 @@ module! riscvPipelinedWith #[(hz : Module)]
   assign isBr = opcode == 0x63;
   assign isLoad = opcode == 0x03;
   assign isStore = opcode == 0x23;
+  assign isCas = (opcode == 0x2F) & (f3 == 3) & (idInstr[31:27] == 5);
 
   wire imm : 64;
   assign imm = isStore ? immS
@@ -211,7 +220,7 @@ module! riscvPipelinedWith #[(hz : Module)]
 
   wire idWe : 1;
   wire idAluOp : 4;
-  assign idWe = isOp | isOpImm | isLui | isAuipc | isJal | isJalr | isLoad;
+  assign idWe = isOp | isOpImm | isLui | isAuipc | isJal | isJalr | isLoad | isCas;
   assign idAluOp = isOp ? {idInstr[30], f3}
                  : (isOpImm ? {(f3 == 5) & idInstr[30], f3} : 0);
 
@@ -220,10 +229,15 @@ module! riscvPipelinedWith #[(hz : Module)]
   -- from before the write, since the file updates at the edge and this read happens before one.
   wire rf1 : 64;
   wire rf2 : 64;
+  wire rfC : 64;
   wire idA : 64;
   wire idB : 64;
   assign rf1 = x[rs1];
   assign rf2 = x[rs2];
+  -- The comparand, which `amocas.d` reads out of its *destination* register. No bypass and no
+  -- forwarding: `riscvHazard` stalls a compare-and-swap until nothing in flight writes `rd`,
+  -- so by the time this read happens the file is already correct.
+  assign rfC = x[rd];
   assign idA = bypA ? wbVal : rf1;
   assign idB = bypB ? wbVal : rf2;
 
@@ -236,9 +250,9 @@ module! riscvPipelinedWith #[(hz : Module)]
   wire stall : 1;
   wire flushIF : 1;
   wire flushID : 1;
-  (hz) hzu (.id_rs1(rs1), .id_rs2(rs2),
+  (hz) hzu (.id_rs1(rs1), .id_rs2(rs2), .id_rd(rd), .id_isCas(isCas),
             .de_rs1(de_rs1), .de_rs2(de_rs2), .de_rd(de_rd),
-            .de_valid(de_valid), .de_isLoad(de_isLoad),
+            .de_valid(de_valid), .de_we(de_we), .de_isLoad(de_isLoad),
             .em_rd(em_rd), .em_we(em_we), .em_valid(em_valid),
             .mw_rd(mw_rd), .mw_we(mw_we), .mw_valid(mw_valid),
             .ex_taken(taken),
@@ -275,6 +289,11 @@ module! riscvPipelinedWith #[(hz : Module)]
   assign eq = exA == exB;
   assign brTaken = (de_f3 == 0) ? eq : ((de_f3 == 1) ? ~eq : (de_f3[0] ? ~lt : lt));
 
+  -- `amocas.d` addresses `rs1` with no offset; the AMO encoding has no immediate, so `de_imm`
+  -- over those bits is the funct7 and `rs2` fields read as a number.
+  wire exAddr : 64;
+  assign exAddr = de_isCas ? exA : aluY;
+
   wire taken : 1;
   wire target : 64;
   wire exLink : 64;
@@ -284,12 +303,29 @@ module! riscvPipelinedWith #[(hz : Module)]
 
   /- ### MEM -/
 
+  /- An atomic occupies MEM for two cycles, which is the whole of what `amocas.d` costs the
+  pipeline. The address goes out in the first and the loaded word arrives in the second -- a
+  synchronous memory answers a cycle late -- so the comparison can only happen in the second,
+  and the conditional write is presented there, to the same address. There is no cycle in which
+  a single-cycle MEM stage could both know the comparison's result and present a write, which
+  is why this stage had to grow a state bit rather than a wider multiplexer.
+
+  `memBusy` is the first cycle, and it holds everything behind: an atomic is the only
+  instruction here that does not leave MEM on the tick it enters. -/
+  wire memBusy : 1;
+  wire casHit : 1;
+  assign memBusy = em_valid & em_isCas & ~casPhase;
+  assign casHit = drdata == em_c;
+
   assign daddr = em_aluY;
   assign dwdata = em_sdata;
-  assign dwrite = em_valid & em_isStore;
+  assign dwrite = (em_valid & em_isStore) | (em_valid & em_isCas & casPhase & casHit);
 
+  -- A load's value is taken off the port in WB, a cycle after MEM. An atomic's cannot be: by
+  -- WB the port is answering the *write* this stage just presented, so the loaded word is
+  -- captured here instead and `mw_isLoad` is held low to say so.
   wire memVal : 64;
-  assign memVal = em_isLink ? em_link : em_aluY;
+  assign memVal = em_isCas ? drdata : (em_isLink ? em_link : em_aluY);
 
   /- ### WB
 
@@ -313,60 +349,66 @@ module! riscvPipelinedWith #[(hz : Module)]
   always @(posedge clk) {
     -- A taken branch redirects; a stall holds the fetch pointer so the same instruction is
     -- fetched again next tick.
-    assign pc = rst ? 0 : (taken ? target : (stall ? pc : pc + 4));
+    assign pc = rst ? 0 : (taken ? target : ((stall | memBusy) ? pc : pc + 4));
 
     -- `flushIF` rather than `taken`: the policy unit decides which stages a redirect kills, and
     -- reading `taken` here instead would leave that decision stated in two places. It was
     -- written that way first, and the `.flushOne` control was *clean* as a result -- the unit's
     -- `flushIF` output had no reader, so breaking it changed nothing. A control that cannot
     -- fail is what found it.
-    assign fd_valid = rst ? 0 : (flushIF ? 0 : (stall ? fd_valid : 1));
-    assign fd_pc = (rst | stall) ? fd_pc : pc;
+    assign fd_valid = rst ? 0 : (flushIF ? 0 : ((stall | memBusy) ? fd_valid : 1));
+    assign fd_pc = (rst | stall | memBusy) ? fd_pc : pc;
     -- The buffer catches whatever is on the port while ID is stalled, and `fd_held` routes ID
     -- to it next cycle. `idInstr` rather than `instr` so a stall lasting two cycles keeps the
     -- word it started with.
     assign fd_instr = idInstr;
-    assign fd_held = rst ? 0 : (flushIF ? 0 : stall);
+    assign fd_held = rst ? 0 : (flushIF ? 0 : (stall | memBusy));
 
     -- ID/EX takes a bubble on a flush *and* on a stall: the stalled instruction stays in ID, so
     -- EX has nothing to do next tick.
-    assign de_valid = rst ? 0 : ((flushID | stall) ? 0 : fd_valid);
-    assign de_pc = fd_pc;
-    assign de_rs1 = rs1;
-    assign de_rs2 = rs2;
-    assign de_rd = rd;
-    assign de_a = idA;
-    assign de_b = idB;
-    assign de_imm = imm;
-    assign de_aluOp = idAluOp;
-    assign de_f3 = f3;
-    assign de_isOp = isOp;
-    assign de_isLui = isLui;
-    assign de_isAuipc = isAuipc;
-    assign de_isJal = isJal;
-    assign de_isJalr = isJalr;
-    assign de_isBr = isBr;
-    assign de_isLoad = isLoad;
-    assign de_isStore = isStore;
-    assign de_we = idWe;
+    assign de_valid = rst ? 0 : (memBusy ? de_valid : ((flushID | stall) ? 0 : fd_valid));
+    assign de_pc = memBusy ? de_pc : (fd_pc);
+    assign de_rs1 = memBusy ? de_rs1 : (rs1);
+    assign de_rs2 = memBusy ? de_rs2 : (rs2);
+    assign de_rd = memBusy ? de_rd : (rd);
+    assign de_a = memBusy ? de_a : (idA);
+    assign de_b = memBusy ? de_b : (idB);
+    assign de_imm = memBusy ? de_imm : (imm);
+    assign de_aluOp = memBusy ? de_aluOp : (idAluOp);
+    assign de_f3 = memBusy ? de_f3 : (f3);
+    assign de_isOp = memBusy ? de_isOp : (isOp);
+    assign de_isLui = memBusy ? de_isLui : (isLui);
+    assign de_isAuipc = memBusy ? de_isAuipc : (isAuipc);
+    assign de_isJal = memBusy ? de_isJal : (isJal);
+    assign de_isJalr = memBusy ? de_isJalr : (isJalr);
+    assign de_isBr = memBusy ? de_isBr : (isBr);
+    assign de_isLoad = memBusy ? de_isLoad : (isLoad);
+    assign de_isStore = memBusy ? de_isStore : (isStore);
+    assign de_isCas = memBusy ? de_isCas : (isCas);
+    assign de_c = memBusy ? de_c : (x[rd]);
+    assign de_we = memBusy ? de_we : (idWe);
 
-    assign em_valid = rst ? 0 : de_valid;
-    assign em_pc = de_pc;
-    assign em_rd = de_rd;
-    assign em_we = de_we;
-    assign em_isLoad = de_isLoad;
-    assign em_isStore = de_isStore;
-    assign em_isLink = de_isJal | de_isJalr;
-    assign em_aluY = aluY;
-    assign em_link = exLink;
-    assign em_sdata = exB;
+    assign em_valid = rst ? 0 : (memBusy ? em_valid : de_valid);
+    assign em_pc = memBusy ? em_pc : (de_pc);
+    assign em_rd = memBusy ? em_rd : (de_rd);
+    assign em_we = memBusy ? em_we : (de_we);
+    assign em_isLoad = memBusy ? em_isLoad : (de_isLoad);
+    assign em_isStore = memBusy ? em_isStore : (de_isStore);
+    assign em_isCas = memBusy ? em_isCas : (de_isCas);
+    assign em_c = memBusy ? em_c : (de_c);
+    assign em_isLink = memBusy ? em_isLink : (de_isJal | de_isJalr);
+    assign em_aluY = memBusy ? em_aluY : (exAddr);
+    assign em_link = memBusy ? em_link : (exLink);
+    assign em_sdata = memBusy ? em_sdata : (exB);
 
-    assign mw_valid = rst ? 0 : em_valid;
+    assign mw_valid = rst ? 0 : (memBusy ? 0 : em_valid);
     assign mw_pc = em_pc;
     assign mw_rd = em_rd;
     assign mw_we = em_we;
     assign mw_val = memVal;
-    assign mw_isLoad = em_isLoad;
+    assign mw_isLoad = em_isLoad & ~em_isCas;
+    -- One tick in phase zero, then back, so an atomic takes exactly two.
+    assign casPhase = rst ? 0 : memBusy;
 
     for i < 32 {
       if #(i == 0) {
