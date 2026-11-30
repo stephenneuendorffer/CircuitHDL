@@ -1755,6 +1755,72 @@ undoing the `Int.ofNat … |>.toNat` round trip `toNatInt` introduces. Without t
 abstracts the shift amount as an opaque variable and reports a spurious counterexample -- the
 `BitVec.ofNatClamp` trap recorded above, reached by a different route.
 
+## The same blur, in hardware and in software
+
+`CircuitHdlTest/Riscv/Blur.lean` generates an RV64I program computing the 3x3 blur, runs it on
+`riscvPipelined`, and compares the frame against what `blur 5 4 8` produces. Both agree with
+`AbstractBlurModel`, so the pixel comparison is close to a foregone conclusion -- it is stated
+because it is the claim a reader wants, not because it is independent of what is already pinned.
+
+**What the exercise is actually for is the cost**, over one 5x4 frame:
+
+| | `blur 5 4 8` | `riscvPipelined` |
+|---|---|---|
+| cycles | **28** (`imgW*imgH + imgW + 3`) | **2860** |
+| instructions | -- | 2645, so 132 a pixel |
+| `seq.firreg` / operations | 14 / 220 | 72 / 795 |
+
+A hundred times the latency for a fifth of the area again. The core is not being slow -- 2645
+instructions in 2860 cycles is better than one per cycle with every load-use stall and taken
+branch included. A blur is nine weighted taps and three channels of packing per pixel, and a
+datapath does all of it at once where a scalar machine does one operation at a time and
+addresses every operand by hand.
+
+### The program clamps at run time, deliberately
+
+Every address is known at generation time, so an unrolled program would be shorter and faster.
+It would also take its edge replication from `AbstractBlurModel.clampIdx` -- the same function
+the comparison is against -- and a convention both sides follow cannot be checked by comparing
+them. So the generator emits a loop and the program computes its own clamps branchlessly:
+`sltiu`/`addi`/`add` for the left column, `xori`/`sltiu`/`addi`/`sub` for the right, and the
+same trick masked by `-t` for the row bases, since RV64I has no multiply and `w * 8` is not a
+power of two at every width.
+
+`blurProgram`'s two loop backedges take their offsets from the length of what they jump over,
+so nothing depends on an instruction count written by hand.
+
+### Two things measured that contradicted the prediction
+
+- **The mutation that drops the column clamp is visible on a *uniform* frame**, where the
+  hardware's matching mutation is not. `CircuitHdlTest/Blur.lean` records `noLeft` as invisible
+  on a flat image because every tap then holds the same value; here the missing guard sends the
+  address *below* the frame rather than one pixel left, so rows 0 and 1 read a word the image
+  never occupied. Predicted wrong before being run.
+- **A tick count and an instruction count written as literals on both sides check nothing.**
+  `line "size" (.., 2639) (.., 2639)` passed while 2639 was wrong: it is the tick the last store
+  lands, and the program retires six more instructions reaching its halt. Counting in one pass
+  gave 2645. The cycle figure is pinned from both sides instead -- complete at 2860, not
+  complete at 2859 -- which is what makes it a measurement rather than a restatement.
+
+### Cost, and the import floor underneath it
+
+**12.9 s** serially on an otherwise idle core, repeats agreeing to 0.5% -- of which **12.2 s is
+import**, measured by timing a file whose entire content is `import CircuitHdlTest.Riscv.Blur`.
+So the module's own elaboration is **0.7 s**: three `fastSim` runs, and one 2860-tick run of
+`riscvPipelined` measures 0.81 s directly, against 34 ms for a model run and 56 ms for
+`VeirBridge.of` the core.
+
+**A per-module figure below about 12 s here has lost the imports.** Every module importing
+`CircuitHdl` and VeIR pays that floor in its own process, which the siblings bear out at 12.8 s,
+21.5 s and 26.3 s; a draft of this section claimed 1.9 s for the module, which is the module's
+work with the floor dropped and is not a figure the serial method produces. It is the same error
+recorded two sections up for `CircuitHdlTest/Riscv.lean`'s "5.7 s". Quote a whole process, or
+quote the difference between two whole processes.
+
+`Module.sim` would be some tens of seconds for the same work and buys nothing here, and the
+netlist is not run at all -- `CircuitHdlTest/Riscv/Pipelined.lean` already pins that the lowered
+core retires identically over seven programs.
+
 ## Conventions
 
 - **A filename matches the primary data structure in it.** `AbstractFifoModel.lean` defines

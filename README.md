@@ -87,6 +87,7 @@ since they are assertions rather than designs:
 | `CircuitHdlTest/Fifo/Imported.lean` | Driving a `hw.module` this package did not build — the boundary, the bridge to `Veir.Netlist`, and the abstraction functions the two files above share. |
 | `CircuitHdlTest/Fifo/AbstractFifoModel.lean`, `AbstractQueueModel.lean` | The two specifications at their edges: saturation, overflow, degenerate depths. |
 | `CircuitHdlTest/FifoHarness.lean` | Shared machinery for checking any design against the models. |
+| `CircuitHdlTest/Riscv/Blur.lean` | The same 3x3 blur as an RV64I program, run on the five-stage core and compared against the dedicated datapath — 2860 cycles against 28 for one 5x4 frame. |
 | `CircuitHdlTest/Blur.lean`, `Blur/AbstractBlurModel.lean` | The blur: its specification at the edges, and the design against it — under back-pressure, across frames, after a reset, and once lowered. Seven one-site mutations, written as one design with a knob whose off position is asserted equal to the real one. |
 | `CircuitHdlTest/Circt.lean` | The CIRCT lowering: the text it emits for the smallest designs, and VeIR's verdict on every example. |
 
@@ -732,6 +733,13 @@ window holds an output and the beat can be taken — the design delivers every p
 still violates AXI-Stream, which is a defect no golden-model test can see. `s.ready`, by contrast,
 does pass `m.ready` straight through, so unlike the FIFOs two of these cannot be chained without a
 skid buffer between them.
+
+**And the same blur runs as software.** `CircuitHdlTest/Riscv/Blur.lean` puts one 5x4 frame
+through the dedicated datapath and through the five-stage RV64I core, which costs **2860 cycles
+against 28** — a hundred times the latency for a fifth of the area again. The core is not being
+slow: it retires 2645 instructions in those 2860 cycles. A blur is nine weighted taps and three
+channels of packing per pixel, and a datapath does all of it at once where a scalar machine does
+one operation at a time and addresses every operand by hand.
 
 ## Clock domains
 

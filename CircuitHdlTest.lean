@@ -38,6 +38,7 @@ import CircuitHdlTest.Riscv.Programs
 import CircuitHdlTest.Riscv.Hazard
 import CircuitHdlTest.Riscv.Pipelined
 import CircuitHdlTest.Riscv.MemoryOrder
+import CircuitHdlTest.Riscv.Blur
 import CircuitHdlTest.Riscv
 
 /-!
@@ -125,6 +126,11 @@ pins the width-error messages, and `#guard` forces evaluation of the simulations
                                 distinguish, and the bent twins each control is built from
 - `CircuitHdlTest.Riscv.Pipelined` -- the five-stage core compared at *retirement* rather than
                                 per tick, since a pipeline has no architectural state in flight
+- `CircuitHdlTest.Riscv.Blur` -- the same blur in hardware and in software: one frame through
+                                the dedicated datapath and through an RV64I program on the
+                                five-stage core. The comparison the file exists for is the
+                                *cost*, since the pixels agreeing follows from both agreeing
+                                with the model
 - `CircuitHdlTest.Riscv`     -- the core against that machine: five programs run in lockstep on
                                 the evaluator and on the lowered netlist, with this file standing
                                 in as both memories, the whole architectural state compared after
