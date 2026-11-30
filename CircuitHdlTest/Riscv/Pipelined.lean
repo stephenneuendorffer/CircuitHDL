@@ -30,13 +30,21 @@ exactly when the sequence of retirements is the sequence of instructions the ISA
 execute, with the effects the ISA gives them, and that is what the pair of checks says.
 
 **Both memories answer one cycle after the address**, which is what a real RAM does and what
-the pipeline is for. The driver therefore carries the two addresses the core presented on the
-*previous* tick and answers those, rather than answering the address it is looking at. One
-consequence is worth stating because it reads as a simplification and is not: `iaddr` and
-`daddr` are both registered outputs, so neither depends on anything the memory returns and no
-fixed point has to be solved. The asynchronous version needed a settle before it could learn
-`daddr`; this one needs a settle only to read the retirement, and would work without one if the
-retirement were an output.
+the pipeline is for. The driver carries the two addresses the core presented on the *previous*
+tick and answers those, rather than answering the address it is looking at.
+
+**One phase a tick, where the single-cycle core needs two.** Everything this driver reads --
+`iaddr`, `daddr`, `dwrite`, `dwdata`, `mw_valid`, `mw_pc` -- is a register or a wire driven
+straight from one, so none of it depends on `instr` or `drdata` and a settle would compute what
+`Sim.stepClock`'s own leading settle computes anyway. `CircuitHdlTest/Riscv.lean` cannot do
+this: in the single-cycle core `daddr` is `aluY` and `dwrite` is `isStore`, both combinational
+in the instruction word, so the address is unknowable until the word has been driven and the
+logic settled.
+
+What removes the dependency is **registering the address between stages**, not the memory
+latency -- the EX/MEM register is what makes `daddr` a register, and it was there before the
+memories became synchronous. The second settle was unnecessary from the moment this design
+existed, and dropping it took the module from 45.1 s to 39.1 s, measured serially under `taskset -c 12`.
 
 **The MEM/WB register is read through `Query`, not through a debug port.** `VeirBridge` keys a
 netlist state by the design's own register names, so the same driver reads `mw_valid` and
@@ -133,12 +141,12 @@ a mismatch. Ticks on which nothing retires contribute nothing to the list, so it
 number of instructions the design believes it executed -- which is itself a thing worth
 comparing, and a pipeline that retired a flushed instruction would be caught by the count before
 any value was examined. -/
-private def retireTrace (s : Sim) (prog : List (BitVec 32)) (n : Nat) :
-    Option (List Retire × List Nat) :=
-  go s.init (List.replicate dmemWords 0) 0 0 n
+private def retireTraceAt (s : Sim) (prog : List (BitVec 32)) (n : Nat) :
+    Option (List (Nat × Retire) × List Nat) :=
+  go s.init (List.replicate dmemWords 0) 0 0 0 n
 where
-  go (σ : s.Rep) (mem : List (BitVec 64)) (prevI prevD : Nat) :
-      Nat → Option (List Retire × List Nat)
+  go (σ : s.Rep) (mem : List (BitVec 64)) (prevI prevD tick : Nat) :
+      Nat → Option (List (Nat × Retire) × List Nat)
     | 0 => some ([], mem.map (·.toNat))
     | k + 1 => do
         -- Answer the addresses presented on the previous tick, which is what a synchronous
@@ -149,34 +157,39 @@ where
           [ (`instr, Value.ofNat 32 instr.toNat),
             (`drdata, Value.ofNat 64 (mem.getD prevD 0).toNat),
             (`rst, Value.ofNat 1 0) ]
-        let σ1 := s.settle σ drive
-        guard (s.ok σ1)
-        let q1 := s.query σ1
-        -- What the core is presenting *during* this tick, to be answered on the next one.
-        let iaddr ← q1.valueOf? `iaddr
-        let daddr ← q1.valueOf? `daddr
-        let dwrite ← q1.valueOf? `dwrite
-        let dwdata ← q1.valueOf? `dwdata
+        -- What the core is presenting *during* this tick, to be answered on the next one, and
+        -- what retires at this tick's edge. All of it is read from `σ` without settling first:
+        -- see the note above on why one phase suffices.
+        let q := s.query σ
+        let iaddr ← q.valueOf? `iaddr
+        let daddr ← q.valueOf? `daddr
+        let dwrite ← q.valueOf? `dwrite
+        let dwdata ← q.valueOf? `dwdata
         let idx := RiscvModel.wordAt (BitVec.ofNat 64 daddr)
-        let σ' := s.stepClock `clk σ1 drive
+        let σ' := s.stepClock `clk σ drive
         guard (s.ok σ')
         -- A store commits at the edge of the tick its address is presented, so the word is in
         -- place for any read answered from the next tick onwards.
         let mem' := if dwrite == 1 then mem.set idx (BitVec.ofNat 64 dwdata) else mem
-        -- `mw_valid` and `mw_pc` are read **before** the edge, from the settled pre-edge state:
-        -- the MEM/WB register then holds the instruction that is about to retire, and after the
-        -- edge it already holds the next one. The register file is read **after**, since the
-        -- write-back is what the edge performs. Reading both from the same side is an
-        -- off-by-one that reports every first retirement as having written nothing.
-        let valid ← q1.valueOf? `mw_valid
-        let rpc ← q1.valueOf? `mw_pc
+        -- `mw_valid` and `mw_pc` are read **before** the edge: the MEM/WB register then holds
+        -- the instruction about to retire, and after the edge it already holds the next one.
+        -- The register file is read **after**, since the write-back is what the edge performs.
+        -- Reading both from the same side is an off-by-one that reports every first retirement
+        -- as having written nothing.
+        let valid ← q.valueOf? `mw_valid
+        let rpc ← q.valueOf? `mw_pc
         let q' := s.query σ'
-        let (rest, finalMem) ← go σ' mem' iaddr idx k
+        let (rest, finalMem) ← go σ' mem' iaddr idx (tick + 1) k
         if valid == 1 then
           let regs ← q'.memOf? `x
-          return ({ pc := rpc, regs := regs } :: rest, finalMem)
+          return ((tick, { pc := rpc, regs := regs }) :: rest, finalMem)
         else
           return (rest, finalMem)
+
+/-- The retirements without their ticks, which is what the comparison wants. -/
+private def retireTrace (s : Sim) (prog : List (BitVec 32)) (n : Nat) :
+    Option (List Retire × List Nat) :=
+  (retireTraceAt s prog n).map (fun (rs, mem) => (rs.map Prod.snd, mem))
 
 /-- The model's own retirement sequence over the same image: one entry per instruction, holding
 the program counter *before* the step and the registers after it. -/
@@ -304,16 +317,14 @@ one falsifies all seven programs at retire 0.
 
 private def timing : String :=
   String.intercalate "\n" (runs.map fun (name, prog, instrs, ticks) =>
-    match retireTrace riscvPipelined prog ticks with
+    match retireTraceAt riscvPipelined prog ticks with
     | none => s!"{name}: failed"
     | some (got, _) =>
-        -- The first tick by which every instruction of the program has retired, found by
-        -- shortening the run until one is missing.
-        let need := (List.range (ticks + 1)).find? (fun t =>
-          match retireTrace riscvPipelined prog t with
-          | none => false
-          | some (g, _) => g.length >= instrs)
-        s!"{name}: {instrs} instrs in {need.getD 0} ticks (trace {got.length})")
+        -- The tick the program's last instruction retired on, read straight off the trace.
+        -- Searching for it by re-running shorter traces costs a run per candidate tick and was
+        -- most of this module's elaboration time before the tick was carried.
+        let need := ((got.take instrs).getLast?.map (·.1 + 1)).getD 0
+        s!"{name}: {instrs} instrs in {need} ticks (trace {got.length})")
 
 /--
 info: arith: 22 instrs in 26 ticks (trace 28)
