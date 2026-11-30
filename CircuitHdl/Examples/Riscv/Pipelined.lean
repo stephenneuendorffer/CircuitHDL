@@ -18,6 +18,26 @@ instruction's effect lands. The single-cycle core finishes an instruction every 
 has five in flight, and the architectural state exists only in the instant an instruction
 retires.
 
+### Both memories answer a cycle after the address
+
+`iaddr` is presented on one edge and `instr` arrives on the next; `daddr` likewise, with
+`drdata` arriving while the load is in WB rather than in MEM. That is what a RAM does, and the
+single-cycle core's combinational memories were the thing a pipeline exists to tolerate.
+
+**It costs nothing, measured**, and the two halves cost nothing for different reasons. The
+instruction side was already a cycle late: an immediate answer was latched into an IF/ID
+register and decoded the following cycle, so moving that register out of the core and into the
+memory changed where it sits rather than when ID sees the word -- the IF/ID register and a
+synchronous memory's output register are the same register. The data side genuinely moved a
+stage, and no program notices because the load-use interlock already held a consumer back
+exactly that long.
+
+What it does cost is **one buffer**. A stall holds `pc`, so the address is presented again and
+the same word returns -- but the word already on the port during the stalling cycle is the
+*next* instruction, and nothing would catch it. `fd_instr` is that one-word buffer and
+`fd_held` says to read from it, which is the whole of the mechanism; `mw_isLoad` is the other
+register the change needs, to know whether WB's value is on the port or in `mw_val`.
+
 ### What "correct" means here, and why it is not what it was
 
 `CircuitHdlTest/Riscv.lean` compares the whole architectural state against `RiscvModel` after
@@ -46,8 +66,9 @@ What is worth stating *here* is the interaction the datapath relies on:
   register updates below take the flush arm first regardless, so the two orderings agree, but a
   future instruction that both branches and loads would make this a real question.
 - **EX/MEM never forwards a load's result**, which matters because `emFwd` below cannot produce
-  one: a load's value arrives from `drdata` during MEM and is not in the EX/MEM register at all.
-  The load-use interlock is what guarantees no consumer is in EX while a load is in MEM. Remove
+  one: a load's value has not arrived while the load is in MEM, and is on the port only once it
+  reaches WB. The load-use interlock is what guarantees no consumer is in EX while a load is in
+  MEM. Remove
   the interlock and this becomes a wrong value rather than a stall, which is what `.noLoadUse`
   demonstrates.
 
@@ -79,6 +100,7 @@ module! riscvPipelinedWith #[(hz : Module)]
   reg fd_valid : 1;
   reg fd_pc : 64;
   reg fd_instr : 32;
+  reg fd_held : 1;
 
   reg de_valid : 1;
   reg de_pc : 64;
@@ -116,39 +138,50 @@ module! riscvPipelinedWith #[(hz : Module)]
   reg mw_rd : 5;
   reg mw_we : 1;
   reg mw_val : 64;
+  reg mw_isLoad : 1;
 
   /- ### IF -/
 
   assign iaddr = pc;
 
-  /- ### ID -- decode `fd_instr`, read the file, and apply the write-first bypass. -/
+  /- ### ID -- decode the arriving word, read the file, and apply the write-first bypass.
+
+  `instr` is the memory's answer to the address presented last cycle, so it *is* the IF/ID
+  pipeline register and the core keeps none of its own -- except when ID cannot consume it. A
+  stall holds `pc`, so the address is presented again and the same word returns a cycle later;
+  but the word already on the port during the stalling cycle is the *next* instruction, and it
+  would be lost. `fd_instr` is the one-word buffer that catches it, and `fd_held` says to read
+  from the buffer rather than the port. -/
+
+  wire idInstr : 32;
+  assign idInstr = fd_held ? fd_instr : instr;
 
   wire opcode : 7;
   wire rd : 5;
   wire f3 : 3;
   wire rs1 : 5;
   wire rs2 : 5;
-  assign opcode = fd_instr[6:0];
-  assign rd = fd_instr[11:7];
-  assign f3 = fd_instr[14:12];
-  assign rs1 = fd_instr[19:15];
-  assign rs2 = fd_instr[24:20];
+  assign opcode = idInstr[6:0];
+  assign rd = idInstr[11:7];
+  assign f3 = idInstr[14:12];
+  assign rs1 = idInstr[19:15];
+  assign rs2 = idInstr[24:20];
 
   wire immI : 64;
   wire immS : 64;
   wire immB : 64;
   wire immU : 64;
   wire immJ : 64;
-  assign immI = {(0 : 52), fd_instr[31:20]}
-              | (fd_instr[31] ? 0xFFFFFFFFFFFFF000 : 0);
-  assign immS = {(0 : 52), fd_instr[31:25], fd_instr[11:7]}
-              | (fd_instr[31] ? 0xFFFFFFFFFFFFF000 : 0);
-  assign immB = {(0 : 51), fd_instr[31], fd_instr[7], fd_instr[30:25], fd_instr[11:8], (0 : 1)}
-              | (fd_instr[31] ? 0xFFFFFFFFFFFFE000 : 0);
-  assign immU = {(0 : 32), fd_instr[31:12], (0 : 12)}
-              | (fd_instr[31] ? 0xFFFFFFFF00000000 : 0);
-  assign immJ = {(0 : 43), fd_instr[31], fd_instr[19:12], fd_instr[20], fd_instr[30:21], (0 : 1)}
-              | (fd_instr[31] ? 0xFFFFFFFFFFE00000 : 0);
+  assign immI = {(0 : 52), idInstr[31:20]}
+              | (idInstr[31] ? 0xFFFFFFFFFFFFF000 : 0);
+  assign immS = {(0 : 52), idInstr[31:25], idInstr[11:7]}
+              | (idInstr[31] ? 0xFFFFFFFFFFFFF000 : 0);
+  assign immB = {(0 : 51), idInstr[31], idInstr[7], idInstr[30:25], idInstr[11:8], (0 : 1)}
+              | (idInstr[31] ? 0xFFFFFFFFFFFFE000 : 0);
+  assign immU = {(0 : 32), idInstr[31:12], (0 : 12)}
+              | (idInstr[31] ? 0xFFFFFFFF00000000 : 0);
+  assign immJ = {(0 : 43), idInstr[31], idInstr[19:12], idInstr[20], idInstr[30:21], (0 : 1)}
+              | (idInstr[31] ? 0xFFFFFFFFFFE00000 : 0);
 
   wire isOp : 1;
   wire isOpImm : 1;
@@ -179,8 +212,8 @@ module! riscvPipelinedWith #[(hz : Module)]
   wire idWe : 1;
   wire idAluOp : 4;
   assign idWe = isOp | isOpImm | isLui | isAuipc | isJal | isJalr | isLoad;
-  assign idAluOp = isOp ? {fd_instr[30], f3}
-                 : (isOpImm ? {(f3 == 5) & fd_instr[30], f3} : 0);
+  assign idAluOp = isOp ? {idInstr[30], f3}
+                 : (isOpImm ? {(f3 == 5) & idInstr[30], f3} : 0);
 
   -- The register reads, each taking the retiring write ahead of the file when `byp` says the
   -- two name the same register. Without it a dependency three instructions back reads the value
@@ -191,8 +224,8 @@ module! riscvPipelinedWith #[(hz : Module)]
   wire idB : 64;
   assign rf1 = x[rs1];
   assign rf2 = x[rs2];
-  assign idA = bypA ? mw_val : rf1;
-  assign idB = bypB ? mw_val : rf2;
+  assign idA = bypA ? wbVal : rf1;
+  assign idB = bypB ? wbVal : rf2;
 
   /- ### The hazard unit -/
 
@@ -221,8 +254,8 @@ module! riscvPipelinedWith #[(hz : Module)]
 
   wire exA : 64;
   wire exB : 64;
-  assign exA = (fwdA == 1) ? emFwd : ((fwdA == 2) ? mw_val : de_a);
-  assign exB = (fwdB == 1) ? emFwd : ((fwdB == 2) ? mw_val : de_b);
+  assign exA = (fwdA == 1) ? emFwd : ((fwdA == 2) ? wbVal : de_a);
+  assign exB = (fwdB == 1) ? emFwd : ((fwdB == 2) ? wbVal : de_b);
 
   wire aluA : 64;
   wire aluB : 64;
@@ -256,7 +289,19 @@ module! riscvPipelinedWith #[(hz : Module)]
   assign dwrite = em_valid & em_isStore;
 
   wire memVal : 64;
-  assign memVal = em_isLoad ? drdata : (em_isLink ? em_link : em_aluY);
+  assign memVal = em_isLink ? em_link : em_aluY;
+
+  /- ### WB
+
+  A load's value arrives one cycle after its address, which is to say in WB rather than in MEM,
+  so the MEM/WB register cannot hold it and `wbVal` takes it off the port instead. `mw_isLoad`
+  is what distinguishes the two, and it is the only new register the change needs. Everything
+  that consumed `mw_val` -- the register write, both forwarding paths and the ID bypass --
+  consumes `wbVal` now, because a stale `mw_val` for a load is whatever the ALU computed, which
+  is the address. -/
+
+  wire wbVal : 64;
+  assign wbVal = mw_isLoad ? drdata : mw_val;
 
   /- ### The edge
 
@@ -277,7 +322,11 @@ module! riscvPipelinedWith #[(hz : Module)]
     -- fail is what found it.
     assign fd_valid = rst ? 0 : (flushIF ? 0 : (stall ? fd_valid : 1));
     assign fd_pc = (rst | stall) ? fd_pc : pc;
-    assign fd_instr = (rst | stall) ? fd_instr : instr;
+    -- The buffer catches whatever is on the port while ID is stalled, and `fd_held` routes ID
+    -- to it next cycle. `idInstr` rather than `instr` so a stall lasting two cycles keeps the
+    -- word it started with.
+    assign fd_instr = idInstr;
+    assign fd_held = rst ? 0 : (flushIF ? 0 : stall);
 
     -- ID/EX takes a bubble on a flush *and* on a stall: the stalled instruction stays in ID, so
     -- EX has nothing to do next tick.
@@ -317,13 +366,14 @@ module! riscvPipelinedWith #[(hz : Module)]
     assign mw_rd = em_rd;
     assign mw_we = em_we;
     assign mw_val = memVal;
+    assign mw_isLoad = em_isLoad;
 
     for i < 32 {
       if #(i == 0) {
         -- `x0` reads as zero in every state, including after a write addressed to it.
         assign x[i] = 0;
       } else {
-        assign x[i] = rst ? 0 : ((mw_valid & mw_we & (mw_rd == i)) ? mw_val : x[i]);
+        assign x[i] = rst ? 0 : ((mw_valid & mw_we & (mw_rd == i)) ? wbVal : x[i]);
       }
     }
   }

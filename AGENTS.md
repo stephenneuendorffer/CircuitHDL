@@ -1568,13 +1568,42 @@ other data mutation shows up as a register. A branch whose operand is forwarded 
 flow, so a forwarding bug becomes a control-flow bug -- which is why the retirement comparison
 checks `pc` and not only the registers.
 
+#### Both memories answer a cycle after the address, and it is free
+
+`iaddr` is presented on one edge and `instr` arrives on the next, `daddr` likewise with `drdata`
+arriving while the load is in WB. **Measured either side of the change, every one of the seven
+programs takes exactly the same number of ticks** -- 22 instructions in 26, 19 in 31, and so on
+-- which is the pipeline doing its job rather than a measurement that failed. The two halves
+are free for different reasons, and the first is the more surprising:
+
+- **The instruction side was already a cycle late.** An immediate answer was latched into an
+  IF/ID register and decoded the following cycle, so moving that register out of the core and
+  into the memory changed where it sits rather than when ID sees the word. An IF/ID register
+  and a synchronous memory's output register are the same register.
+- **The data side genuinely moved**, MEM to WB, and no program notices because the load-use
+  interlock already held a consumer back exactly that long.
+
+**The design is not indifferent to the protocol**, checked rather than assumed: answering
+`instr` for the address presented in the current tick instead of the previous one falsifies all
+seven programs at retire 0.
+
+The cost is two registers: a one-word buffer catching the instruction already on the port while
+ID is stalled -- a stall holds `pc` so the address is re-presented, but the word in flight would
+otherwise be lost -- and `mw_isLoad`, to know whether WB's value is on the port or in `mw_val`.
+
+It also simplified the testbench's obligation rather than complicating it. `iaddr` and `daddr`
+are registered outputs that depend on nothing the memory returns, so there is no fixed point;
+the asynchronous version needed a settle before it could learn `daddr`, and this one needs one
+only to read the retirement.
+
 #### Cost and size
 
-90 combinational statements against the single-cycle core's 71, and **70 `seq.firreg`s and 792
+92 combinational statements against the single-cycle core's 71, and **72 `seq.firreg`s and 795
 operations against 33 and 660**. The register count is where a pipeline shows: 32 of the 70 are
-the file, which both designs have, so the pipeline registers are 37 against 1. The operation
+the file, which both designs have, so the pipeline registers are 39 against 1. The operation
 count moves by a fifth, because a pipeline does not compute more -- it computes the same things
-further apart. Both pinned in `CircuitHdlTest/Riscv/Pipelined.lean`.
+further apart. Synchronous memory accounts for two of the registers and three of the operations. All
+pinned in `CircuitHdlTest/Riscv/Pipelined.lean`.
 
 Measured serially under `taskset -c 12`: 26.3 s for `CircuitHdlTest/Riscv/Hazard.lean`, 21.5 s
 for `CircuitHdlTest/Riscv/Pipelined.lean`, 8.4 s for the design. All inside the per-module

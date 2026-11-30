@@ -29,6 +29,15 @@ it is high, the retiring instruction's `mw_pc` is checked against the model's pr
 exactly when the sequence of retirements is the sequence of instructions the ISA says to
 execute, with the effects the ISA gives them, and that is what the pair of checks says.
 
+**Both memories answer one cycle after the address**, which is what a real RAM does and what
+the pipeline is for. The driver therefore carries the two addresses the core presented on the
+*previous* tick and answers those, rather than answering the address it is looking at. One
+consequence is worth stating because it reads as a simplification and is not: `iaddr` and
+`daddr` are both registered outputs, so neither depends on anything the memory returns and no
+fixed point has to be solved. The asynchronous version needed a settle before it could learn
+`daddr`; this one needs a settle only to read the retirement, and would work without one if the
+retirement were an output.
+
 **The MEM/WB register is read through `Query`, not through a debug port.** `VeirBridge` keys a
 netlist state by the design's own register names, so the same driver reads `mw_valid` and
 `mw_pc` out of the evaluator and out of `Veir.Netlist` alike. The alternative is an RVFI-style
@@ -78,17 +87,22 @@ the mesh's first switch closed exactly such a loop while simulating correctly on
 #guard riscvPipelined.settleOrder.unresolved = []
 #guard riscvPipelined.arrays = [(`x, [32], 64)]
 #guard riscvPipelined.mems = []
-#guard ((riscvPipelined.body.filter (!Process.isSequential ·)).flatMap Process.body).length = 90
+#guard ((riscvPipelined.body.filter (!Process.isSequential ·)).flatMap Process.body).length = 92
 
 -- The lowered pair, pinned for the mesh's reason: the numbers may move, but not silently.
 --
--- 70 `seq.firreg`s and 792 operations, against the single-cycle core's 33 and 660. The register
+-- 72 `seq.firreg`s and 795 operations, against the single-cycle core's 33 and 660. The register
 -- count is the honest measure of what a pipeline costs -- 32 of those are the file, which both
--- designs have, so the pipeline registers are 37 against the single-cycle core's 1. The
+-- designs have, so the pipeline registers are 39 against the single-cycle core's 1. The
 -- operation count moves far less, by a fifth, because the datapath is the same datapath: a
 -- pipeline does not compute more, it computes the same things further apart.
+--
+-- Synchronous memory cost **two registers and three operations**, 70 to 72 and 792 to 795: the
+-- instruction hold buffer's valid bit, `mw_isLoad`, and the multiplexers selecting between the
+-- buffer and the port and between `mw_val` and `drdata`. A memory latency is almost free in the
+-- core and expensive in the schedule, which is the usual shape and the reason to pipeline.
 #guard ((VeirBridge.of riscvPipelined).map (fun b => (b.info.regs.size, b.info.ops.size)))
-         = some (70, 792)
+         = some (72, 795)
 
 -- The hazard unit stands alone as well, which is what lets `CircuitHdlTest/Riscv/Hazard.lean`
 -- check the policy without a datapath around it.
@@ -121,25 +135,33 @@ comparing, and a pipeline that retired a flushed instruction would be caught by 
 any value was examined. -/
 private def retireTrace (s : Sim) (prog : List (BitVec 32)) (n : Nat) :
     Option (List Retire × List Nat) :=
-  go s.init (List.replicate dmemWords 0) n
+  go s.init (List.replicate dmemWords 0) 0 0 n
 where
-  go (σ : s.Rep) (mem : List (BitVec 64)) : Nat → Option (List Retire × List Nat)
+  go (σ : s.Rep) (mem : List (BitVec 64)) (prevI prevD : Nat) :
+      Nat → Option (List Retire × List Nat)
     | 0 => some ([], mem.map (·.toNat))
     | k + 1 => do
-        let q := s.query σ
-        let pc ← q.valueOf? `iaddr
-        let instr := RiscvModel.fetch prog (BitVec.ofNat 64 pc)
-        let drive : State := [(`instr, Value.ofNat 32 instr.toNat), (`rst, Value.ofNat 1 0)]
+        -- Answer the addresses presented on the previous tick, which is what a synchronous
+        -- memory does. At the first tick there is no previous address; the core is still in
+        -- its power-up state with `fd_valid` low, so whatever is answered is discarded.
+        let instr := RiscvModel.fetch prog (BitVec.ofNat 64 prevI)
+        let drive : State :=
+          [ (`instr, Value.ofNat 32 instr.toNat),
+            (`drdata, Value.ofNat 64 (mem.getD prevD 0).toNat),
+            (`rst, Value.ofNat 1 0) ]
         let σ1 := s.settle σ drive
         guard (s.ok σ1)
         let q1 := s.query σ1
+        -- What the core is presenting *during* this tick, to be answered on the next one.
+        let iaddr ← q1.valueOf? `iaddr
         let daddr ← q1.valueOf? `daddr
         let dwrite ← q1.valueOf? `dwrite
         let dwdata ← q1.valueOf? `dwdata
         let idx := RiscvModel.wordAt (BitVec.ofNat 64 daddr)
-        let σ' := s.stepClock `clk σ1
-          ((`drdata, Value.ofNat 64 (mem.getD idx 0).toNat) :: drive)
+        let σ' := s.stepClock `clk σ1 drive
         guard (s.ok σ')
+        -- A store commits at the edge of the tick its address is presented, so the word is in
+        -- place for any read answered from the next tick onwards.
         let mem' := if dwrite == 1 then mem.set idx (BitVec.ofNat 64 dwdata) else mem
         -- `mw_valid` and `mw_pc` are read **before** the edge, from the settled pre-edge state:
         -- the MEM/WB register then holds the instruction that is about to retire, and after the
@@ -149,7 +171,7 @@ where
         let valid ← q1.valueOf? `mw_valid
         let rpc ← q1.valueOf? `mw_pc
         let q' := s.query σ'
-        let (rest, finalMem) ← go σ' mem' k
+        let (rest, finalMem) ← go σ' mem' iaddr idx k
         if valid == 1 then
           let regs ← q'.memOf? `x
           return ({ pc := rpc, regs := regs } :: rest, finalMem)
@@ -255,6 +277,55 @@ fwdpri: ok
 -/
 #guard_msgs in
 #eval IO.println (report pipeNet)
+
+/-! ### What the memory latency costs, which is nothing
+
+Retirements and the ticks they took, per program. A correctness report says the machine is
+right and says nothing about whether it is a pipeline; this is the line that would notice a
+change making every instruction take five cycles.
+
+**Moving both memories from answering immediately to answering a cycle later cost zero ticks on
+every program**, and the figures below are identical either side of that change. That is the
+pipeline doing its job rather than a measurement failure, and the two halves have different
+explanations:
+
+- the instruction side was already a cycle late. An asynchronous memory's word was latched into
+  an IF/ID register and decoded the following cycle, so moving the register out of the core and
+  into the memory changed where it sits and not when ID sees the word. The two are the same
+  register;
+- the data side genuinely moved, from MEM to WB, and no program notices because the load-use
+  interlock already held a consumer back exactly that long. A latency the pipeline was already
+  covering costs nothing to make real.
+
+**The design is not indifferent to the protocol**, which was checked rather than assumed:
+answering `instr` for the address being presented in the current tick rather than the previous
+one falsifies all seven programs at retire 0.
+-/
+
+private def timing : String :=
+  String.intercalate "\n" (runs.map fun (name, prog, instrs, ticks) =>
+    match retireTrace riscvPipelined prog ticks with
+    | none => s!"{name}: failed"
+    | some (got, _) =>
+        -- The first tick by which every instruction of the program has retired, found by
+        -- shortening the run until one is missing.
+        let need := (List.range (ticks + 1)).find? (fun t =>
+          match retireTrace riscvPipelined prog t with
+          | none => false
+          | some (g, _) => g.length >= instrs)
+        s!"{name}: {instrs} instrs in {need.getD 0} ticks (trace {got.length})")
+
+/--
+info: arith: 22 instrs in 26 ticks (trace 28)
+loop: 19 instrs in 31 ticks (trace 32)
+jump: 5 instrs in 13 ticks (trace 12)
+mem: 10 instrs in 14 ticks (trace 20)
+branch: 13 instrs in 23 ticks (trace 30)
+loaduse: 8 instrs in 14 ticks (trace 18)
+fwdpri: 6 instrs in 10 ticks (trace 16)
+-/
+#guard_msgs in
+#eval IO.println timing
 
 /-! ### Negative controls
 
