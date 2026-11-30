@@ -34,6 +34,9 @@ import CircuitHdlTest.Blur.AbstractBlurModel
 import CircuitHdlTest.Blur
 import CircuitHdlTest.Riscv.Alu
 import CircuitHdlTest.Riscv.Model
+import CircuitHdlTest.Riscv.Programs
+import CircuitHdlTest.Riscv.Hazard
+import CircuitHdlTest.Riscv.Pipelined
 import CircuitHdlTest.Riscv
 
 /-!
@@ -115,6 +118,12 @@ pins the width-error messages, and `#guard` forces evaluation of the simulations
                                 delegated to the same `Veir.Data.RISCV` functions the ALU was
                                 proved against, and the decode written out independently of the
                                 design's
+- `CircuitHdlTest.Riscv.Programs` -- the RV64I encoders and the seven programs, shared by both
+                                cores so the two results are over one instruction stream
+- `CircuitHdlTest.Riscv.Hazard` -- the pipeline's hazard policy over every case it can
+                                distinguish, and the bent twins each control is built from
+- `CircuitHdlTest.Riscv.Pipelined` -- the five-stage core compared at *retirement* rather than
+                                per tick, since a pipeline has no architectural state in flight
 - `CircuitHdlTest.Riscv`     -- the core against that machine: five programs run in lockstep on
                                 the evaluator and on the lowered netlist, with this file standing
                                 in as both memories, the whole architectural state compared after

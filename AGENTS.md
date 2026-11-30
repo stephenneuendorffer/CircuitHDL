@@ -1497,6 +1497,94 @@ The settle-order `#guard` is known to bite: moving `assign pcPlus4 = pcr + 4;` b
 that reads it fires **it alone**, with all five programs green on both semantics, because the
 sort repairs the order the source lost.
 
+### The five-stage core, and why its comparison had to change
+
+`CircuitHdl/Examples/Riscv/Pipelined.lean` is the same instruction set and the same boundary as
+the single-cycle core -- port for port -- with IF, ID, EX, MEM and WB. It is the first design
+here with **no architectural state mid-flight**: five instructions are in progress, the register
+file holds a mixture of committed and uncommitted values, `iaddr` is a fetch pointer rather than
+an architectural program counter, and two of the five may be on a path a branch is about to
+discard. Comparing the whole state after every tick, which is what `CircuitHdlTest/Riscv.lean`
+does, has no meaning here.
+
+So the comparison is **per retirement**. Each tick the MEM/WB register is read; when `mw_valid`
+is low nothing is compared and `RiscvModel` does not advance, and when it is high the retiring
+`mw_pc` is checked against the model's program counter before stepping and the register file
+after. Two details of that cost time:
+
+- **`mw_valid` and `mw_pc` come from before the edge and the register file from after.** After
+  the edge MEM/WB already holds the next instruction. Reading both from the same side reports
+  every first retirement as having written nothing, which is what it did.
+- **Memory is compared once at the end, not at retirement.** A store writes memory in MEM and
+  retires in WB, so for one tick the testbench's memory holds a store the model has not made.
+  Comparing at retirement reports a difference on every store.
+
+No debug port is needed for any of it: `VeirBridge` keys a netlist state by the design's own
+register names, so the same driver reads the pipeline registers out of the evaluator and out of
+`Veir.Netlist`. An RVFI-style retirement port would be hardware existing only to be observed.
+
+**A core-to-core comparison would be vacuous and is deliberately absent.** Both cores are
+compared against `modelTrace` on the program counter and all thirty-two registers at every
+retirement, so two designs that pass agree with each other by construction. The non-vacuous
+version is a model written elsewhere, which is what the ALU theorems already have.
+
+#### The hazard policy is a submodule, and that bought three things
+
+`riscvHazard` takes the register addresses and valid bits of the stages in flight and returns
+the operand selects, the interlock and the two flushes; the datapath obeys and contains no
+hazard reasoning. The arrangement is `meshRouteUnit`'s, and it paid the same way:
+
+- **The policy is checked exhaustively** -- 4096 forwarding cases, 256 bypass, 256 interlock --
+  because the unit compares register numbers only for equality, so four distinct values with
+  zero among them cover every pattern the fields can make. That argument is what makes the check
+  cheap and it is an argument, not a proof: it would stop holding if a register number acquired
+  a meaning.
+- **The mutation knob costs forty lines instead of two hundred and fifty.** `blurBent`
+  transcribes `blur` whole; here only the policy unit is transcribed, and
+  `riscvPipelinedWith` is instantiated against whichever copy is wanted. `module!` admits an
+  arbitrary term as the instantiated module, so a `Module` can be a module *parameter* --
+  checked, along with the fact that **a submodule's own `name` does not reach the flattened
+  parent**, which is why `pipeBent_ok_is_pipelined` is `rfl` with no `with name := ..`.
+- **The two levels catch different things**, and the table is the evidence rather than the
+  claim. `fwdPriority` is wrong in 21 policy cases of 4096 -- half a percent, since it needs two
+  writers to one register in flight -- where dropping a forwarding path is wrong in 336.
+
+#### Two findings from the mutation run, and both were the run earning its keep
+
+- **`flushOne` was CLEAN against every program, and the cause was a defect.** `fd_valid` was
+  written from `taken` rather than from the hazard unit's `flushIF`, so that output had no
+  reader and breaking it changed nothing: the policy owned the decision and the datapath
+  restated it. Wiring `flushIF` made the mutation falsify `loop`, `jump` and `branch`. A
+  mutation left green is the more valuable half of a run, and this is the clearest instance of
+  it in the repository.
+- **`fwdPriority` and `noLoadUse` are each caught by exactly one program**, and both programs
+  were written for this design. None of the five inherited from the single-cycle core contains
+  a load-use pair or two in-flight writers to one register, so both controls were worthless
+  until `pLoadUse` and `pFwdPriority` existed. Measured by reading the five before writing
+  either.
+
+`noFwdEX` is worth one more line: it falsifies `loop` on the **program counter**, where every
+other data mutation shows up as a register. A branch whose operand is forwarded decides control
+flow, so a forwarding bug becomes a control-flow bug -- which is why the retirement comparison
+checks `pc` and not only the registers.
+
+#### Cost and size
+
+90 combinational statements against the single-cycle core's 71, and **70 `seq.firreg`s and 792
+operations against 33 and 660**. The register count is where a pipeline shows: 32 of the 70 are
+the file, which both designs have, so the pipeline registers are 37 against 1. The operation
+count moves by a fifth, because a pipeline does not compute more -- it computes the same things
+further apart. Both pinned in `CircuitHdlTest/Riscv/Pipelined.lean`.
+
+Measured serially under `taskset -c 12`: 26.3 s for `CircuitHdlTest/Riscv/Hazard.lean`, 21.5 s
+for `CircuitHdlTest/Riscv/Pipelined.lean`, 8.4 s for the design. All inside the per-module
+budget, so the netlist half was not split into a sibling module the way the FIFOs are. Note
+that a serial figure pays a process's whole import cost: the same two modules read 11 s and
+under inside a parallel `lake test`, which is the queueing artifact in the other direction.
+
+`CircuitHdlTest/Riscv/Programs.lean` holds the encoders and the programs, shared by both cores
+so the two results are over one instruction stream rather than two that happen to share names.
+
 ### Reaching past veir to the Sail model
 
 Both RISC-V results are stated against `../veir`'s `Veir/Data/RISCV`, which *documents* itself as

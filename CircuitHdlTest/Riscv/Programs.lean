@@ -1,0 +1,161 @@
+-- This file is licensed under the Apache License v2.0 with LLVM Exceptions.
+-- See https://llvm.org/LICENSE.txt for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
+
+import CircuitHdl
+
+/-!
+RV64I instruction encodings and the programs both cores are run on.
+
+`CircuitHdlTest/Riscv.lean` drives the single-cycle core and `CircuitHdlTest/Riscv/Pipelined.lean`
+the five-stage one, and they compare against the same `RiscvModel` over the same image. Sharing
+the encoders and the programs is what makes those two results comparable: a program exercising a
+hazard in one and a different instruction sequence in the other would leave the pipeline's extra
+claim resting on nothing.
+
+The encoders are shared with the model as well -- both machines are driven from one image -- so a
+wrong encoder does not make a comparison lie, it makes a program test something other than its
+name suggests. The three `#guard`s below pin encodings computable by hand against the ISA manual,
+which is what keeps a program's name honest.
+-/
+
+namespace CircuitHdl
+namespace RiscvPrograms
+
+/-- An instruction word from its six fields, in the order RV64I lays them out. -/
+def enc (f7 : BitVec 7) (rs2 rs1 : BitVec 5) (f3 : BitVec 3) (rd : BitVec 5)
+    (op : BitVec 7) : BitVec 32 :=
+  f7 ++ rs2 ++ rs1 ++ f3 ++ rd ++ op
+
+/-- A byte offset as the 64-bit value a branch or jump field is cut from. -/
+def off (n : Int) : BitVec 64 := BitVec.ofInt 64 n
+
+def rT (f7 : BitVec 7) (f3 : BitVec 3) (rd rs1 rs2 : BitVec 5) : BitVec 32 :=
+  enc f7 rs2 rs1 f3 rd 0x33
+def iT (op : BitVec 7) (f3 : BitVec 3) (rd rs1 : BitVec 5) (imm : BitVec 12) : BitVec 32 :=
+  enc (imm.extractLsb 11 5) (imm.extractLsb 4 0) rs1 f3 rd op
+def sT (f3 : BitVec 3) (rs1 rs2 : BitVec 5) (imm : BitVec 12) : BitVec 32 :=
+  enc (imm.extractLsb 11 5) rs2 rs1 f3 (imm.extractLsb 4 0) 0x23
+def bT (f3 : BitVec 3) (rs1 rs2 : BitVec 5) (o : BitVec 64) : BitVec 32 :=
+  enc (o.extractLsb 12 12 ++ o.extractLsb 10 5) rs2 rs1 f3
+      (o.extractLsb 4 1 ++ o.extractLsb 11 11) 0x63
+def uT (op : BitVec 7) (rd : BitVec 5) (imm : BitVec 20) : BitVec 32 := imm ++ rd ++ op
+def jT (rd : BitVec 5) (o : BitVec 64) : BitVec 32 :=
+  (o.extractLsb 20 20 ++ o.extractLsb 10 1 ++ o.extractLsb 11 11 ++ o.extractLsb 19 12)
+    ++ rd ++ 0x6F#7
+
+def addR (rd rs1 rs2 : BitVec 5) : BitVec 32 := rT 0 0 rd rs1 rs2
+def subR (rd rs1 rs2 : BitVec 5) : BitVec 32 := rT 0x20 0 rd rs1 rs2
+def sllR (rd rs1 rs2 : BitVec 5) : BitVec 32 := rT 0 1 rd rs1 rs2
+def sltR (rd rs1 rs2 : BitVec 5) : BitVec 32 := rT 0 2 rd rs1 rs2
+def sltuR (rd rs1 rs2 : BitVec 5) : BitVec 32 := rT 0 3 rd rs1 rs2
+def xorR (rd rs1 rs2 : BitVec 5) : BitVec 32 := rT 0 4 rd rs1 rs2
+def srlR (rd rs1 rs2 : BitVec 5) : BitVec 32 := rT 0 5 rd rs1 rs2
+def sraR (rd rs1 rs2 : BitVec 5) : BitVec 32 := rT 0x20 5 rd rs1 rs2
+def orR (rd rs1 rs2 : BitVec 5) : BitVec 32 := rT 0 6 rd rs1 rs2
+def andR (rd rs1 rs2 : BitVec 5) : BitVec 32 := rT 0 7 rd rs1 rs2
+
+def addi (rd rs1 : BitVec 5) (imm : BitVec 12) : BitVec 32 := iT 0x13 0 rd rs1 imm
+def slti (rd rs1 : BitVec 5) (imm : BitVec 12) : BitVec 32 := iT 0x13 2 rd rs1 imm
+def sltiu (rd rs1 : BitVec 5) (imm : BitVec 12) : BitVec 32 := iT 0x13 3 rd rs1 imm
+def xori (rd rs1 : BitVec 5) (imm : BitVec 12) : BitVec 32 := iT 0x13 4 rd rs1 imm
+def ori (rd rs1 : BitVec 5) (imm : BitVec 12) : BitVec 32 := iT 0x13 6 rd rs1 imm
+def andi (rd rs1 : BitVec 5) (imm : BitVec 12) : BitVec 32 := iT 0x13 7 rd rs1 imm
+def slli (rd rs1 : BitVec 5) (sh : BitVec 6) : BitVec 32 :=
+  iT 0x13 1 rd rs1 (0#6 ++ sh)
+def srli (rd rs1 : BitVec 5) (sh : BitVec 6) : BitVec 32 :=
+  iT 0x13 5 rd rs1 (0#6 ++ sh)
+def srai (rd rs1 : BitVec 5) (sh : BitVec 6) : BitVec 32 :=
+  iT 0x13 5 rd rs1 (0x10#6 ++ sh)
+def lui (rd : BitVec 5) (imm : BitVec 20) : BitVec 32 := uT 0x37 rd imm
+def auipc (rd : BitVec 5) (imm : BitVec 20) : BitVec 32 := uT 0x17 rd imm
+def jal (rd : BitVec 5) (o : Int) : BitVec 32 := jT rd (off o)
+def jalr (rd rs1 : BitVec 5) (imm : BitVec 12) : BitVec 32 := iT 0x67 0 rd rs1 imm
+def beq (rs1 rs2 : BitVec 5) (o : Int) : BitVec 32 := bT 0 rs1 rs2 (off o)
+def bne (rs1 rs2 : BitVec 5) (o : Int) : BitVec 32 := bT 1 rs1 rs2 (off o)
+def blt (rs1 rs2 : BitVec 5) (o : Int) : BitVec 32 := bT 4 rs1 rs2 (off o)
+def bge (rs1 rs2 : BitVec 5) (o : Int) : BitVec 32 := bT 5 rs1 rs2 (off o)
+def bltu (rs1 rs2 : BitVec 5) (o : Int) : BitVec 32 := bT 6 rs1 rs2 (off o)
+def bgeu (rs1 rs2 : BitVec 5) (o : Int) : BitVec 32 := bT 7 rs1 rs2 (off o)
+def ld (rd rs1 : BitVec 5) (imm : BitVec 12) : BitVec 32 := iT 0x03 3 rd rs1 imm
+def sd (rs1 rs2 : BitVec 5) (imm : BitVec 12) : BitVec 32 := sT 3 rs1 rs2 imm
+
+-- Three encodings computable by hand from the ISA manual, so that a wrong encoder is caught here
+-- rather than by a program quietly testing an instruction other than the one it names.
+#guard addi 1 0 5 = 0x00500093#32
+#guard addR 3 1 2 = 0x002081B3#32
+#guard lui 1 0x12345 = 0x123450B7#32
+
+/-! ### The programs -/
+
+/-- Every `OP` and `OP-IMM` form, plus `LUI` and `AUIPC`, on operands that straddle the sign bit:
+`x2` holds all ones, so the signed and unsigned comparisons disagree and the two right shifts do
+as well. -/
+def pArith : List (BitVec 32) :=
+  [ lui 1 0x12345, addi 2 0 0xFFF, addi 3 0 7,
+    addR 4 1 3, subR 5 1 3, andR 6 1 2, orR 7 3 1, xorR 8 1 2,
+    sllR 9 3 3, srlR 10 2 3, sraR 11 2 3, sltR 12 2 3, sltuR 13 2 3,
+    slti 14 2 5, sltiu 15 2 5, xori 16 3 0xFFF, ori 17 3 8, andi 18 2 0x55,
+    slli 19 3 40, srli 20 2 40, srai 21 2 40, auipc 22 1 ]
+
+/-- A backward branch: accumulate `1 + 2 + 3 + 4 + 5` and fall out when the counter reaches six.
+The loop runs five times, so the trace covers a branch taken repeatedly and then not. -/
+def pLoop : List (BitVec 32) :=
+  [ addi 1 0 0, addi 2 0 1, addi 3 0 6,
+    addR 1 1 2, addi 2 2 1, blt 2 3 (-8), addi 4 0 99 ]
+
+/-- A jump and an indirect return, which is the only path that writes `pc + 4` to a register.
+
+The return is `jalr x0, 1(x1)` rather than `jalr x0, 0(x1)` so that the computed target is **odd**
+and the ISA's clearing of bit 0 decides where control lands. With the zero offset the mask was
+dead: deleting it from the design disturbed nothing, measured. -/
+def pJump : List (BitVec 32) :=
+  [ jal 1 8, addi 5 0 11, addi 6 0 22, jalr 0 1 1, addi 7 0 33 ]
+
+/-- Stores and loads at three word addresses, including one holding all ones. -/
+def pMem : List (BitVec 32) :=
+  [ addi 1 0 0x40, addi 2 0 0x5A, sd 1 2 0, ld 3 1 0,
+    addi 4 1 8, sd 1 3 8, ld 5 4 0, addi 6 0 0xFFF, sd 1 6 16, ld 7 1 16 ]
+
+/-- All six branch kinds, each on operands that make the answer depend on signedness: `x10` is
+negative, so `blt` takes where `bltu` does not. -/
+def pBranch : List (BitVec 32) :=
+  [ addi 1 0 5, addi 2 0 7, addi 10 0 0xFFF,
+    beq 1 1 8, addi 3 0 1, bne 1 1 8, addi 4 0 2,
+    blt 1 2 8, addi 5 0 3, bge 1 2 8, addi 6 0 4,
+    bltu 10 1 8, addi 7 0 5, blt 10 1 8, addi 8 0 6, addi 9 0 7 ]
+
+/-- A load whose result the *next* instruction consumes, which is the one hazard forwarding
+cannot cover: the value arrives from memory at the end of MEM, and the consumer wants it in EX
+one tick earlier. The five-stage core stalls a cycle; the single-cycle core has no such notion
+and runs the same program unchanged.
+
+Measured, and the reason this program exists: none of the five programs above contains a
+load-use pair. `pMem`'s loads are consumed two or more instructions later, so the interlock
+could be deleted without any of them noticing. -/
+def pLoadUse : List (BitVec 32) :=
+  [ addi 1 0 0x40, addi 2 0 0x5A, sd 1 2 0,
+    ld 3 1 0, addi 4 3 1, addR 5 3 4, ld 6 1 0, sd 1 6 8 ]
+
+/-- Two instructions in flight writing the same register, with a third reading it. The consumer
+must take the **newer** value, so the forwarding network's priority between EX/MEM and MEM/WB
+decides the answer.
+
+Also absent from the five above, and the subtlest of the hazards: a design preferring the older
+source is wrong only when both match, which needs two writers to one register within three
+instructions. `x1` is written twice in a row here and read immediately after, so `addR 2 1 0`
+must see 7 rather than 5, and `addR 3 1 0` the tick later must see 7 as well. -/
+def pFwdPriority : List (BitVec 32) :=
+  [ addi 1 0 5, addi 1 0 7, addR 2 1 0, addR 3 1 0, addi 1 1 1, addR 4 1 0 ]
+
+/-- Each program with a name and a tick count that carries it past its last instruction. -/
+def programs : List (String × List (BitVec 32) × Nat) :=
+  [ ("arith", pArith, 23), ("loop", pLoop, 20), ("jump", pJump, 12),
+    ("mem", pMem, 11), ("branch", pBranch, 14),
+    ("loaduse", pLoadUse, 9), ("fwdpri", pFwdPriority, 7) ]
+
+
+end RiscvPrograms
+end CircuitHdl

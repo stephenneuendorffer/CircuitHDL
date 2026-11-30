@@ -25,7 +25,10 @@ import CircuitHdlTest.Mesh.Switch
 import CircuitHdlTest.Blur.AbstractBlurModel
 import CircuitHdlTest.Riscv.Alu
 import CircuitHdlTest.Riscv.Model
+import CircuitHdlTest.Riscv.Programs
+import CircuitHdlTest.Riscv.Hazard
 import CircuitHdlTest.Riscv
+import CircuitHdlTest.Riscv.Pipelined
 
 /-!
 The subset of the suite that does not run bounded refinement proofs, for iterating on the language

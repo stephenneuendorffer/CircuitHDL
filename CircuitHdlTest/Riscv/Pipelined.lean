@@ -1,0 +1,320 @@
+-- This file is licensed under the Apache License v2.0 with LLVM Exceptions.
+-- See https://llvm.org/LICENSE.txt for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
+
+import CircuitHdl
+import CircuitHdlTest.FifoHarness
+import CircuitHdlTest.Riscv.Model
+import CircuitHdlTest.Riscv.Programs
+import CircuitHdlTest.Riscv.Hazard
+
+/-!
+The five-stage core against the same reference machine, compared at retirement.
+
+`CircuitHdlTest/Riscv.lean` compares the single-cycle core's whole architectural state after
+every tick, which it can do because every tick of that design *is* an instruction. Nothing of
+the sort is available here. Five instructions are in flight, the register file holds a mixture
+of committed values and values the ISA says are not yet written, `iaddr` is a fetch pointer
+rather than an architectural program counter, and two of the five may be on a path a branch is
+about to discard.
+
+### What is compared, and when
+
+**One model step per retirement.** Each tick, the MEM/WB register is read: when `mw_valid` is
+low -- a bubble, a stall or a flush -- nothing is compared and the model does not advance. When
+it is high, the retiring instruction's `mw_pc` is checked against the model's program counter
+*before* the step, and the register file against the model's *after* it. A pipeline is correct
+exactly when the sequence of retirements is the sequence of instructions the ISA says to
+execute, with the effects the ISA gives them, and that is what the pair of checks says.
+
+**The MEM/WB register is read through `Query`, not through a debug port.** `VeirBridge` keys a
+netlist state by the design's own register names, so the same driver reads `mw_valid` and
+`mw_pc` out of the evaluator and out of `Veir.Netlist` alike. The alternative is an RVFI-style
+retirement port, which would be hardware existing only to be observed; this design has none.
+
+**Memory is compared once, at the end.** A store writes memory in MEM and retires in WB, so for
+one tick the testbench's memory holds a store the model has not yet made. Comparing memory at
+retirement would report a difference on every store and say nothing about the design. Running
+past the last instruction drains the pipeline, and the two memories are compared there.
+
+### Two claims, and a third that would prove nothing
+
+| | |
+|---|---|
+| the retirement sequence matches `RiscvModel` | `report riscvPipelined`, seven programs |
+| the lowered netlist retires identically | `report pipeNet`, the same seven |
+
+A direct comparison between the two cores looks like the obvious third check and **is vacuous**,
+which is worth recording rather than discovering twice. `checkOne` compares the program counter
+and all thirty-two registers at every retirement against `modelTrace`, so two designs that both
+pass agree with each other by construction: there is nothing a core-to-core comparison could
+report that the model comparison has not already reported. `AGENTS.md`'s rule is that a check
+unable to fail is worth nothing, and this one cannot.
+
+The comparison that would *not* be vacuous is against a model written somewhere else, which is
+what `CircuitHdlTest/Riscv/Alu.lean` already does for the arithmetic by calling `Veir.Data.RISCV`
+rather than restating it. `RiscvModel`'s decode is this repository's, so a misreading of RV64I
+shared by the model and both cores stays invisible here whatever is compared against what.
+-/
+
+namespace CircuitHdl
+
+open Lean
+open Veir.Data
+open RiscvPrograms
+
+/-! ### The design is well formed
+
+`settleOrder.unresolved` matters more here than anywhere else in the package. Forwarding is a
+genuine feedback path -- EX reads a value the stage ahead of it is producing -- so a
+combinational loop is a real possibility rather than a formality, and `AGENTS.md` records that
+the mesh's first switch closed exactly such a loop while simulating correctly on its own.
+-/
+
+#guard (Module.check riscvPipelined).isOk
+#guard riscvPipelined.singleClocked
+#guard riscvPipelined.settleOrder.unresolved = []
+#guard riscvPipelined.arrays = [(`x, [32], 64)]
+#guard riscvPipelined.mems = []
+#guard ((riscvPipelined.body.filter (!Process.isSequential ·)).flatMap Process.body).length = 90
+
+-- The lowered pair, pinned for the mesh's reason: the numbers may move, but not silently.
+--
+-- 70 `seq.firreg`s and 792 operations, against the single-cycle core's 33 and 660. The register
+-- count is the honest measure of what a pipeline costs -- 32 of those are the file, which both
+-- designs have, so the pipeline registers are 37 against the single-cycle core's 1. The
+-- operation count moves far less, by a fifth, because the datapath is the same datapath: a
+-- pipeline does not compute more, it computes the same things further apart.
+#guard ((VeirBridge.of riscvPipelined).map (fun b => (b.info.regs.size, b.info.ops.size)))
+         = some (70, 792)
+
+-- The hazard unit stands alone as well, which is what lets `CircuitHdlTest/Riscv/Hazard.lean`
+-- check the policy without a datapath around it.
+#guard (Module.check riscvHazard).isOk
+#guard riscvHazard.settleOrder.unresolved = []
+
+/-! ### Running the design
+
+The two-phase tick is the single-cycle core's: settle with the instruction to learn `daddr`,
+then take the edge with the addressed word on `drdata`. What differs is everything after the
+edge, since a tick is no longer an instruction. -/
+
+/-- How many words the testbench's data memory holds, as in `CircuitHdlTest/Riscv.lean`: the
+core emits a whole 64-bit address and the decode is `RiscvModel.wordAt`. -/
+private def dmemWords : Nat := 64
+
+/-- One retirement: the program counter of the instruction leaving WB, and the register file as
+it stands after the write-back. -/
+private structure Retire where
+  pc : Nat
+  regs : List Nat
+  deriving DecidableEq, Repr
+
+/-- The retirement trace of `n` ticks, and the memory the run left behind.
+
+`none` once the simulation has failed or a read has gone missing, which is distinguishable from
+a mismatch. Ticks on which nothing retires contribute nothing to the list, so its length is the
+number of instructions the design believes it executed -- which is itself a thing worth
+comparing, and a pipeline that retired a flushed instruction would be caught by the count before
+any value was examined. -/
+private def retireTrace (s : Sim) (prog : List (BitVec 32)) (n : Nat) :
+    Option (List Retire × List Nat) :=
+  go s.init (List.replicate dmemWords 0) n
+where
+  go (σ : s.Rep) (mem : List (BitVec 64)) : Nat → Option (List Retire × List Nat)
+    | 0 => some ([], mem.map (·.toNat))
+    | k + 1 => do
+        let q := s.query σ
+        let pc ← q.valueOf? `iaddr
+        let instr := RiscvModel.fetch prog (BitVec.ofNat 64 pc)
+        let drive : State := [(`instr, Value.ofNat 32 instr.toNat), (`rst, Value.ofNat 1 0)]
+        let σ1 := s.settle σ drive
+        guard (s.ok σ1)
+        let q1 := s.query σ1
+        let daddr ← q1.valueOf? `daddr
+        let dwrite ← q1.valueOf? `dwrite
+        let dwdata ← q1.valueOf? `dwdata
+        let idx := RiscvModel.wordAt (BitVec.ofNat 64 daddr)
+        let σ' := s.stepClock `clk σ1
+          ((`drdata, Value.ofNat 64 (mem.getD idx 0).toNat) :: drive)
+        guard (s.ok σ')
+        let mem' := if dwrite == 1 then mem.set idx (BitVec.ofNat 64 dwdata) else mem
+        -- `mw_valid` and `mw_pc` are read **before** the edge, from the settled pre-edge state:
+        -- the MEM/WB register then holds the instruction that is about to retire, and after the
+        -- edge it already holds the next one. The register file is read **after**, since the
+        -- write-back is what the edge performs. Reading both from the same side is an
+        -- off-by-one that reports every first retirement as having written nothing.
+        let valid ← q1.valueOf? `mw_valid
+        let rpc ← q1.valueOf? `mw_pc
+        let q' := s.query σ'
+        let (rest, finalMem) ← go σ' mem' k
+        if valid == 1 then
+          let regs ← q'.memOf? `x
+          return ({ pc := rpc, regs := regs } :: rest, finalMem)
+        else
+          return (rest, finalMem)
+
+/-- The model's own retirement sequence over the same image: one entry per instruction, holding
+the program counter *before* the step and the registers after it. -/
+private def modelTrace (prog : List (BitVec 32)) (n : Nat) : List Retire :=
+  go RiscvModel.init n
+where
+  go (m : RiscvModel) : Nat → List Retire
+    | 0 => []
+    | k + 1 =>
+        let before := m.pc
+        let m' := m.step (RiscvModel.fetch prog m.pc)
+        { pc := before.toNat, regs := m'.regs.map (·.toNat) } :: go m' k
+
+/-- The model's memory after `n` instructions. -/
+private def modelMem (prog : List (BitVec 32)) (n : Nat) : List Nat :=
+  go RiscvModel.init n |>.mem.map (·.toNat)
+where
+  go (m : RiscvModel) : Nat → RiscvModel
+    | 0 => m
+    | k + 1 => go (m.step (RiscvModel.fetch prog m.pc)) k
+
+/-- Where a retirement sequence first disagrees with the model, named by retirement and field. -/
+private def firstDiff (got want : List Retire) : Option String :=
+  let rec go : Nat → List Retire → List Retire → Option String
+    | _, [], [] => none
+    | i, g :: gs, w :: ws =>
+        if g.pc != w.pc then some s!"retire {i} pc {g.pc} against {w.pc}"
+        else if g.regs != w.regs then
+          let bad := (List.range 32).filter (fun k => g.regs.getD k 0 != w.regs.getD k 0)
+          let k := bad.head?.getD 0
+          some s!"retire {i} x{k} {g.regs.getD k 0} against {w.regs.getD k 0}"
+        else go (i + 1) gs ws
+    | i, [], _ => some s!"only {i} retirements"
+    | i, _, [] => some s!"more than {i} retirements"
+  go 0 got want
+
+/-- Run one program and say what happened, in a line naming itself. -/
+private def checkOne (s : Sim) (name : String) (prog : List (BitVec 32)) (instrs ticks : Nat) :
+    String :=
+  match retireTrace s prog ticks with
+  | none => s!"{name}: simulation failed"
+  | some (got, mem) =>
+      -- A retirement past the end of the program is the all-zero word executing as a no-op that
+      -- advances, which both machines agree on; the comparison is over the program's own
+      -- instructions and the model is stepped exactly that many times.
+      match firstDiff (got.take instrs) (modelTrace prog instrs) with
+      | some d => s!"{name}: {d}"
+      | none =>
+          if got.length < instrs then s!"{name}: only {got.length} retirements"
+          else if mem != modelMem prog instrs then s!"{name}: memory differs"
+          else s!"{name}: ok"
+
+/-- Each program with the number of its own instructions that must retire, and a tick budget
+that carries the last of them out of WB. A five-stage pipeline needs four ticks beyond the last
+fetch to drain, plus one per stall and two per taken branch. -/
+private def runs : List (String × List (BitVec 32) × Nat × Nat) :=
+  [ ("arith", pArith, 22, 32), ("loop", pLoop, 19, 44), ("jump", pJump, 5, 24),
+    ("mem", pMem, 10, 24), ("branch", pBranch, 13, 40),
+    ("loaduse", pLoadUse, 8, 24), ("fwdpri", pFwdPriority, 6, 20) ]
+
+private def report (s : Sim) : String :=
+  String.intercalate "\n" (runs.map fun (name, prog, instrs, ticks) =>
+    checkOne s name prog instrs ticks)
+
+/-! ### The evaluator against the model -/
+
+/--
+info: arith: ok
+loop: ok
+jump: ok
+mem: ok
+branch: ok
+loaduse: ok
+fwdpri: ok
+-/
+#guard_msgs in
+#eval IO.println (report riscvPipelined)
+
+/-! ### The lowered netlist against the model
+
+The same seven programs under `Veir.Netlist`. This is the layer that says anything about what
+would be built: the result above is a result about an evaluator, and a lowering that emitted the
+wrong operation would leave it green. The forwarding multiplexers are the new hardware here, and
+they are the part a wrong lowering would most plausibly get right in the evaluator and wrong in
+the netlist, since nothing else in the package selects between three sources by a two-bit value.
+-/
+
+private def pipeNet : Sim := lowered riscvPipelined
+
+/--
+info: arith: ok
+loop: ok
+jump: ok
+mem: ok
+branch: ok
+loaduse: ok
+fwdpri: ok
+-/
+#guard_msgs in
+#eval IO.println (report pipeNet)
+
+/-! ### Negative controls
+
+Each `PipeBug` setting instantiated into the *same* datapath, run over the same seven programs.
+`pipeBent_ok_is_pipelined` in `CircuitHdlTest/Riscv/Hazard.lean` is what makes each of these a
+one-site change against the design rather than a separate transcription of a core.
+
+`CircuitHdlTest/Riscv/Hazard.lean` already shows every setting is wrong *as a policy*. This is
+the other half and it is not the same question: a policy can be wrong in cases no program
+reaches, and a program can be wrong for a reason the policy survey cannot see.
+
+Three things the report below established, each by being run:
+
+- **`fwdPriority` is caught by `fwdpri` and by nothing else**, and `noLoadUse` by `loaduse` and
+  nothing else. Those are the two programs written for this design;  the five inherited from
+  the single-cycle core leave both controls worthless. That is the third time in this pair of
+  directories a control has been found vacuous by running it, and the first where the remedy
+  was a program rather than a different mutation.
+- **`flushOne` was CLEAN**, and the reason was a defect in the datapath rather than a gap in
+  the programs: `fd_valid` was written from `taken` instead of from the hazard unit's
+  `flushIF`, so that output had no reader and breaking it changed nothing. Wiring it made the
+  mutation falsify `loop`, `jump` and `branch`. A mutation that cannot fail is the more
+  valuable half of a mutation run, and this one earned its keep on the first attempt.
+- **`noFwdEX` falsifies `loop` on the program counter**, at `retire 18 pc 12 against 24`, where
+  every other data mutation shows up as a register. A branch whose operand is forwarded decides
+  control flow, so a forwarding bug becomes a control-flow bug -- which is why the retirement
+  comparison checks `pc` as well as the registers rather than trusting the instruction stream.
+-/
+
+private def bentReport : String :=
+  String.intercalate "\n" (bugs.flatMap fun (name, b) =>
+    let s : Sim := riscvPipelinedWith (riscvHazardBent b)
+    let bad := runs.filterMap fun (pname, prog, instrs, ticks) =>
+      let r := checkOne s pname prog instrs ticks
+      if r == s!"{pname}: ok" then none else some s!"{name}/{r}"
+    if bad.isEmpty then [s!"{name}: CLEAN -- no program sees it"] else bad)
+
+/--
+info: noFwdEX/arith: retire 3 x4 305418240 against 305418247
+noFwdEX/loop: retire 18 pc 12 against 24
+noFwdEX/mem: retire 3 x3 0 against 90
+noFwdEX/loaduse: retire 3 x3 0 against 90
+noFwdEX/fwdpri: retire 2 x2 5 against 7
+noFwdMEM/arith: retire 4 x5 305418240 against 305418233
+noFwdMEM/loop: retire 3 x1 0 against 1
+noFwdMEM/mem: retire 3 x3 0 against 90
+noFwdMEM/loaduse: retire 3 x3 0 against 90
+noFwdMEM/fwdpri: retire 3 x3 5 against 7
+fwdPriority/fwdpri: retire 2 x2 5 against 7
+noBypass/arith: retire 3 x4 7 against 305418247
+noBypass/loop: retire 4 x2 1 against 2
+noBypass/mem: retire 3 x3 0 against 90
+noBypass/loaduse: retire 3 x3 0 against 90
+noBypass/fwdpri: retire 4 x1 6 against 8
+noLoadUse/loaduse: retire 4 x4 65 against 91
+flushOne/loop: retire 6 pc 28 against 12
+flushOne/jump: retire 2 pc 8 against 12
+flushOne/branch: retire 5 pc 20 against 24
+-/
+#guard_msgs in
+#eval IO.println bentReport
+
+end CircuitHdl

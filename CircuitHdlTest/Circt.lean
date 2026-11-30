@@ -135,6 +135,13 @@ private def verifies (m : Module) : Bool :=
 -- memory written under a condition in the same module.
 #guard verifies riscv
 
+-- The five-stage core, which is the largest design here that is not a mesh, and the only one
+-- whose submodule is supplied as a parameter rather than named: `riscvPipelinedWith` is
+-- instantiated against `riscvHazard`, and a flattening that mishandled that would show up here
+-- as IR the verifier refuses rather than as a wrong answer.
+#guard verifies riscvPipelined
+#guard verifies riscvHazard
+
 /-! ### What it refuses
 
 Each of these is a design the evaluator will happily run but that has no structural reading, so

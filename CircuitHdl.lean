@@ -32,6 +32,8 @@ import CircuitHdl.Examples.Mesh
 import CircuitHdl.Examples.Blur.AbstractBlurModel
 import CircuitHdl.Examples.Blur
 import CircuitHdl.Examples.Riscv.Alu
+import CircuitHdl.Examples.Riscv.Hazard
+import CircuitHdl.Examples.Riscv.Pipelined
 import CircuitHdl.Examples.Riscv
 
 /-!
@@ -105,4 +107,9 @@ language they need:
                                       thirty-two entry register file read by value, a program
                                       counter, and a port pair for each of instruction and data
                                       memory, executing one instruction per clock edge
+- `CircuitHdl.Examples.Riscv.Hazard` -- the forwarding, interlock and flush policy of the
+                                      pipeline, as a unit of its own so it can be checked over
+                                      every case rather than over the cases a program reaches
+- `CircuitHdl.Examples.Riscv.Pipelined` -- the same instruction set and the same boundary in
+                                      five stages, over a hazard unit supplied as a parameter
 -/
