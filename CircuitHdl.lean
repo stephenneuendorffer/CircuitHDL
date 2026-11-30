@@ -102,7 +102,7 @@ language they need:
                                       choosing between them. The one design here whose
                                       specification was written in another repository
 - `CircuitHdl.Examples.Riscv`   -- a single-cycle in-order RV64I core around that ALU: a
-                                      thirty-two entry register file read by value, a data
-                                      memory, and an instruction bus, executing one instruction
-                                      per clock edge
+                                      thirty-two entry register file read by value, a program
+                                      counter, and a port pair for each of instruction and data
+                                      memory, executing one instruction per clock edge
 -/

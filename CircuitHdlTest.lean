@@ -116,10 +116,10 @@ pins the width-error messages, and `#guard` forces evaluation of the simulations
                                 proved against, and the decode written out independently of the
                                 design's
 - `CircuitHdlTest.Riscv`     -- the core against that machine: five programs run in lockstep on
-                                the evaluator and on the lowered netlist, with the whole
-                                architectural state compared after every instruction, and the
-                                three conventions the two machines share pinned directly because
-                                comparing them cannot see one
+                                the evaluator and on the lowered netlist, with this file standing
+                                in as both memories, the whole architectural state compared after
+                                every instruction, and the three conventions the two machines
+                                share pinned directly because comparing them cannot see one
 - `CircuitHdlTest.Mesh`   -- that the assembled mesh delivers: corner to corner in each
                                 direction, under contention, and without interleaving two packets
                                 sharing an output. One `#eval` rather than many `#guard`s, because

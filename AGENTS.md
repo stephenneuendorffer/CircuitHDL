@@ -1394,11 +1394,36 @@ splitting one argument across two files. Revisit the arrangement once a second d
 ### The core around it, and the half the ALU proof cannot reach
 
 `CircuitHdl/Examples/Riscv.lean` is a single-cycle in-order RV64I core: one instruction per clock
-edge, a thirty-two entry register file read by value, a 64-word data memory, and **no instruction
-memory**. `Sim.init` is every signal at its power-up value with no way to preload a cell, so a
-program held inside the design could only be written in through its own write port one word per
-cycle. The core presents `pc` as an output and takes `instr` as an input instead, and the
-testbench is the instruction memory.
+edge, a thirty-two entry register file read by value, a program counter, and **no memory of
+either kind**. Each memory is a pair of ports -- `iaddr` out with `instr` back, `daddr` out with
+`drdata` back plus `dwdata`/`dwrite` forward -- and `CircuitHdlTest/Riscv.lean` supplies both.
+
+The instruction side has to be external: `Sim.init` is every signal at its power-up value with no
+way to preload a cell, so a program held inside the design could only be written in through its
+own write port one word per cycle.
+
+**The data side did not have to be, and moving it out bought three things**, which is worth
+recording because only the first is the one anybody asks for. The boundary now describes a
+memory rather than *this* memory. The address is whole -- `daddr` is `aluY` unsliced, where an
+internal `memory dmem[64]` forced `aluY[8:3]` to keep every address inside a `seq.firmem` port,
+putting a restriction on RV64I into the datapath for a reason belonging to the storage; with no
+`seq.firmem` in the design the out-of-range divergence `CircuitHdlTest/Circt.lean` pins is
+unreachable from this core rather than avoided by it. And one tick became a function of `pcr`,
+two register values, `instr` and `drdata` -- all `BitVec` -- where it had been a function of 64
+memory words as well, which is the shape no symbolic proof reduces through.
+
+**A testbench pays for it with a second settle per tick.** Both reads are combinational, so the
+address is not knowable until the logic has settled: `Sim.settle` runs with the instruction
+alone, `daddr` is read out, and `Sim.stepClock` then takes the edge with `drdata` presented. One
+settle suffices only because `daddr`, `dwdata` and `dwrite` depend on nothing coming back from
+the memory. A design computing an address from loaded data would need a memory that answers
+inside the settle.
+
+Measured either side of the change: 71 combinational statements against 70, and **660 lowered
+operations against 667** with the register count unmoved at 33. A `seq.firmem` is not a
+`seq.firreg`, and what went -- the memory, its two ports, the address extract and the write-back
+multiplexer -- nearly cancelled four new ports' worth of `hw.output` operands. The datapath is
+where the operations are.
 
 `CircuitHdlTest/Riscv/Model.lean` is the reference machine, and the division of labour is the
 point: the ALU theorems say each operation computes what RV64I says, and say nothing about *when*
@@ -1419,22 +1444,58 @@ Three things that cost time or would have:
   whose computed target is already even, so deleting the ISA's clearing of bit 0 from the design
   disturbed nothing. The offset is `1` now. That is the second control in this pair of files
   found worthless by running the mutation rather than by reading it, the other being `rsAmount`.
-- **The core is smaller lowered than it looks.** 33 `seq.firreg`s and 667 operations, against the
+- **The core is smaller lowered than it looks.** 33 `seq.firreg`s and 660 operations, against the
   mesh's 320 and 7214: a register file is one register per entry rather than one per bit, and an
   operation here is 64 bits wide where the mesh's are 13. So the netlist runs the whole program
-  set rather than a sample, and `CircuitHdlTest/Riscv.lean` elaborates in **5.7 s**.
+  set rather than a sample.
+- **`CircuitHdlTest/Riscv.lean` costs 12.8 s**, measured by `scripts/profile.sh` under
+  `taskset -c 12`, against 7.9 s for the design. This file recorded **5.7 s** before, which is
+  not a figure that method produces: measured the same way, the version before the memory ports
+  reads 12.2 s. So the second settle a two-phase testbench pays is worth about 5%, and the 5.7 s
+  was the queueing artifact this file warns about two hundred lines further up. Both numbers are
+  well inside the per-module budget.
 
-Five design mutations, each run. Making `aluB` take the immediate under `OP` falsifies all five
+Eight design mutations, each run. Making `aluB` take the immediate under `OP` falsifies all five
 programs; a taken branch advancing by four falsifies `loop` and `branch`; `jalr` leaving bit 0 set
-falsifies `jump` at tick 2; `x0` as an ordinary register falsifies `jump` at tick 2; `maddr` as
-`aluY[7:2]` and a load that does not assert `we` each falsify `mem`. The report names the tick and
-the field, which is what comparing after **every** instruction buys -- a final-state comparison on
-a program with a loop reports two numbers and leaves the tick to be found by hand.
+falsifies `jump` at tick 2; `x0` as an ordinary register falsifies `jump` at tick 2; a load that
+does not assert `we` falsifies `mem`; and one mutation per wire of the data port -- `dwdata` from
+`rs1v`, `dwrite` on a load as well as a store, `daddr` from `aluA` -- falsifies `mem` at a
+different tick apiece. The report names the tick and the field, which is what comparing after
+**every** instruction buys: a final-state comparison on a program with a loop reports two numbers
+and leaves the tick to be found by hand.
 
-**Three conventions the comparison cannot see**, because the core and the model share them: the
-address truncated to bits 8..3 so the memory aliases every 512 bytes, an unimplemented opcode
-advancing as a no-op, and `x0` reading zero. Each is pinned against a written-out expectation,
-for the reason `Port.wires` and `Port.signals` are.
+**The last three replaced a control that externalising the memory deleted**, which is the thing
+to watch for in a restructuring: `maddr` as `aluY[7:2]` had covered the address path, and with
+the address whole there is no slice to skew. All five of the surviving mutations were re-run
+after the change and still falsify exactly what they are recorded as falsifying.
+
+**Three conventions the comparison cannot see**, because the two machines share them: the address
+truncated to bits 8..3 so the memory aliases every 512 bytes, an unimplemented opcode advancing
+as a no-op, and `x0` reading zero. Each is pinned against a written-out expectation, for the
+reason `Port.wires` and `Port.signals` are. **Only the last two are the core's** -- the aliasing
+is now shared between `RiscvModel.wordAt` and the memory the testbench attaches, so `alias-512`
+pins the testbench and a different memory on the same core would alias differently.
+
+### What stands between the core and a symbolic step theorem
+
+`CircuitHdlTest/Riscv.lean` carries `riscvSteps` and the settle-order `#guard` the ALU has, so
+the cheap half of the machinery is in place and nothing uses it yet. Two measurements bound what
+remains, both taken rather than guessed:
+
+- **The register-file read does not fan out.** `assign rs1v = x[rs1];` is `Expr.select` over
+  thirty-two elements at a symbolic index, and the expectation was a thirty-two way nested `ite`
+  needing a folding lemma like `fold_lsStage`. Reduced against `State.HoldsArray` it stops at
+  `ws[off]?` with `off` symbolic -- one opaque term, which is the shape the rest of the datapath
+  wants. What it needs is an `eval_select_singleton` beside `eval_elem` in
+  `CircuitHdl/SelectChain.lean`, with the range condition from `BitVec.isLt`.
+- **The cost is that the ALU is instantiated twice.** Flattening puts both six-stage shift chains
+  into the seventy-one statements, and the chains are what cost the ALU's own reduction 12.9 s.
+  `cmp` computes only `slt` and `sltu`, so its shifters are dead in every arm a branch reaches,
+  and the reduction walks them regardless.
+
+The settle-order `#guard` is known to bite: moving `assign pcPlus4 = pcr + 4;` below the `nextPc`
+that reads it fires **it alone**, with all five programs green on both semantics, because the
+sort repairs the order the source lost.
 
 ### Reaching past veir to the Sail model
 

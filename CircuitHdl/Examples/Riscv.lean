@@ -17,14 +17,28 @@ resolve and the architectural state after each edge is the state the ISA says it
 which is what makes the core comparable against `../veir`'s behavioural model instruction by
 instruction rather than only at the end of a program.
 
-### Instructions arrive on a port
+### Both memories are outside, and the program counter is not
 
-The core has a data memory and no instruction memory. `Sim.init` is every signal at its power-up
-value and offers no way to preload a cell, so a program held inside the design could only be
-written in through the design's own write port, one word per cycle, before anything could run.
-Instead the core presents `pc` as an output and takes `instr` as an input: the testbench holds the
-program, reads the address the core is fetching, and drives the word back. That is an instruction
-*bus*, and it is what a core with an external instruction memory has anyway.
+The core holds architectural state -- `pcr` and the thirty-two registers -- and no memory. Each
+memory is a pair of ports: `iaddr` out with `instr` back, `daddr` out with `drdata` back and
+`dwdata`/`dwrite` forward. A testbench supplies both.
+
+The instruction side has to be this way. `Sim.init` is every signal at its power-up value and
+offers no way to preload a cell, so a program held inside the design could only be written in
+through the design's own write port, one word per cycle, before anything could run.
+
+The data side was a `memory dmem[64] : 64` inside the module and did not have to change, which is
+why what it cost is worth recording. A core carrying 64 words of private RAM has a boundary that
+describes *that* memory rather than a memory; the address had to be truncated to stay inside it,
+which put a restriction on RV64I into the datapath for a reason belonging to the storage; and one
+tick was a function of 64 memory words, which is the shape no symbolic proof reduces through.
+Externalised, a tick is a function of `pcr`, two register values, `instr` and `drdata`, and
+nothing else.
+
+Both reads are **combinational**: the word is expected back in the settle that produced the
+address. That is an asynchronous-read memory, which is what a single-cycle core needs and what
+the internal `dmem` already was. A testbench therefore settles once to learn `daddr` before it
+can drive `drdata`, and `CircuitHdlTest/Riscv.lean` does exactly that.
 
 ### What is implemented, and what is left out
 
@@ -34,9 +48,9 @@ three groups, each omitted deliberately:
 - **the `*W` operations** (`addw`, `slliw`, …), which would each add an arm to `riscvAlu` and a
   32-bit result path. `Veir.Data.RISCV` models all of them, so the omission is one of scope and
   not of reach;
-- **sub-word loads and stores** (`lw`, `lh`, `lb` and their unsigned forms), which need byte lanes
-  in a memory whose element is a word. `ld`/`sd` at a word-aligned address is the whole of the
-  memory interface here;
+- **sub-word loads and stores** (`lw`, `lh`, `lb` and their unsigned forms), which need byte
+  lanes. `ld`/`sd` at a word-aligned address is the whole of the memory interface here, which is
+  why `dwrite` is one bit and carries no byte enables;
 - **`fence`, `ecall`, `ebreak` and the CSRs**, which describe a machine rather than a datapath.
 
 An instruction outside that set is not refused -- the core has nowhere to report a refusal. Every
@@ -59,13 +73,20 @@ branch path, and the second instance is what lets the branch condition inherit
 `CircuitHdlTest/Riscv/Alu.lean`'s proof of `slt` and `sltu` instead of repeating the sign
 correction here.
 
-### Addresses are truncated to the memory, deliberately
+### The address is whole, and the aliasing belongs to whoever attaches a memory
 
-`maddr` is bits 8 down to 3 of the computed address: word-aligned, and six bits for a 64-word
-memory. A wider address would reach the divergence `CircuitHdlTest/Circt.lean` pins -- the
-evaluator raises `indexOutOfRange` where a `seq.firmem` port truncates -- and the two semantics
-would disagree on a program that strayed. Slicing here keeps every address in range by
-construction, and the cost is that the memory aliases every 512 bytes.
+`daddr` is `aluY`: the full 64-bit byte address RV64I computes, unsliced.
+
+It was `aluY[8:3]` while the memory was internal, and the reason is worth keeping because it is a
+reason that no longer applies. A `seq.firmem` port is only as wide as its depth needs, so an
+address past the end reaches the divergence `CircuitHdlTest/Circt.lean` pins -- the evaluator
+raises `indexOutOfRange` where the netlist truncates and writes in range. Slicing kept every
+address inside the memory by construction, at the cost of aliasing every 512 bytes and of a
+restriction on the architecture sitting in the datapath.
+
+With no `seq.firmem` in the design there is no port to overrun, so the divergence is unreachable
+from this core rather than avoided by it. Whatever aliasing a testbench's memory has is that
+memory's, and `CircuitHdlTest/Riscv.lean` pins the 64-word one it attaches.
 -/
 
 namespace CircuitHdl
@@ -77,15 +98,16 @@ open Lean
 Verilog equivalent of the state, with the combinational block elided:
 
 ```verilog
-module riscv(input clk, input rst, input [31:0] instr, output [63:0] pc);
+module riscv(input clk, input rst,
+             output [63:0] iaddr, input [31:0] instr,
+             output [63:0] daddr, input [63:0] drdata,
+             output [63:0] dwdata, output dwrite);
   reg [63:0] pcr;
   reg [63:0] x [0:31];
-  reg [63:0] dmem [0:63];
-  assign pc = pcr;
+  assign iaddr = pcr;
   always @(posedge clk) begin
     pcr <= rst ? 0 : nextPc;
     if (!rst && we && rd != 0) x[rd] <= wbval;
-    if (!rst && isStore) dmem[maddr] <= rs2v;
   end
 endmodule
 ```
@@ -93,12 +115,12 @@ endmodule
 The write port is spelled one element at a time rather than as `assign x[wa] = wd;`, for
 `regFile`'s reason: the reset has to reach every register and a dynamic write reaches only the
 one it addresses, so written this way the decoder and the reset are the same multiplexer. -/
-module! riscv #[] (clk : 1, rst : 1, instr : 32) -> (pc : 64) {
+module! riscv #[] (clk : 1, rst : 1, instr : 32, drdata : 64)
+    -> (iaddr : 64, daddr : 64, dwdata : 64, dwrite : 1) {
   reg pcr : 64;
   reg x[32] : 64;
-  memory dmem[64] : 64;
 
-  assign pc = pcr;
+  assign iaddr = pcr;
 
   -- The fields, named once. Every one is a slice of the instruction word, so the decode below
   -- compares constants rather than taking anything apart a second time.
@@ -208,18 +230,20 @@ module! riscv #[] (clk : 1, rst : 1, instr : 32) -> (pc : 64) {
                 : (isJalr ? jalrTarget
                 : ((isBr & taken) ? pcTarget : pcPlus4));
 
-  -- The data memory, addressed by the word the ALU computed. One read port serves both the load
-  -- and the read-modify-write below, so a tick that stores nothing writes back what it read.
-  wire maddr : 6;
-  wire memOld : 64;
-  assign maddr = aluY[8:3];
-  assign memOld = dmem[maddr];
+  -- The data memory port. The address is `aluY` whole -- `rs1 + immI` for a load and
+  -- `rs1 + immS` for a store, both of which the ALU already computed -- and `dwrite` is the only
+  -- thing that distinguishes a tick that writes from one that does not. An internal memory
+  -- needed a value on every tick and so wrote back what it had just read; a port needs an enable
+  -- instead, which is one wire against two and says what it means.
+  assign daddr = aluY;
+  assign dwdata = rs2v;
+  assign dwrite = isStore;
 
   -- What is written back, and whether anything is. A branch and a store write no register, and
   -- an opcode this core does not implement writes none either.
   wire wbval : 64;
   wire we : 1;
-  assign wbval = isLoad ? memOld : ((isJal | isJalr) ? pcPlus4 : aluY);
+  assign wbval = isLoad ? drdata : ((isJal | isJalr) ? pcPlus4 : aluY);
   assign we = isOp | isOpImm | isLui | isAuipc | isJal | isJalr | isLoad;
 
   always @(posedge clk) {
@@ -233,8 +257,6 @@ module! riscv #[] (clk : 1, rst : 1, instr : 32) -> (pc : 64) {
         assign x[i] = rst ? 0 : ((we & (rd == i)) ? wbval : x[i]);
       }
     }
-
-    assign dmem[maddr] = (isStore & ~rst) ? rs2v : memOld;
   }
 }
 

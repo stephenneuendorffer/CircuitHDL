@@ -29,15 +29,20 @@ second, since a program would have to shift by 32 or more to notice.
 
 ### This is a model of the core's ISA, not of RV64I
 
-Three of the core's decisions are restrictions on the architecture rather than readings of it, and
-the model restates each. A shared convention cannot be checked by comparing the two sides, so each
-is pinned directly in `CircuitHdlTest/Riscv.lean` instead:
+Three restrictions on the architecture stand between this machine and RV64I, and the model
+restates each. A shared convention cannot be checked by comparing the two sides, so each is
+pinned directly in `CircuitHdlTest/Riscv.lean` instead:
 
 - **memory is 64 words and the address is truncated** to bits 8..3 of the computed address, so the
   address space aliases every 512 bytes;
 - **an unimplemented opcode is a no-op that advances** `pc` by four, because the core has nowhere
   to report a refusal;
 - **`x0` reads as zero** including on the cycle a write is addressed to it.
+
+The first of those is no longer a decision of the *core's*. The core emits a whole 64-bit address
+on `daddr` and has no memory, so the truncation is shared between `wordAt` below and the sixty-four
+word memory `CircuitHdlTest/Riscv.lean` attaches -- which is why `wordAt` is public rather than
+private, and why the testbench decodes through it instead of writing the slice again.
 
 Everything else here is RV64I as `Veir.Data.RISCV` defines it. In particular the immediates go
 through veir's own `addi`, `slli`, `lui` and `auipc` rather than through a sign extension written
