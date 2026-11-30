@@ -96,6 +96,29 @@ python3 -I "$ROOT/scripts/genblur.py" > "$WORK/blur.mlir"
 od -An -tx4 -v "$WORK/image.bin" | tr -s ' ' '\n' | grep -v '^$' > "$WORK/image.hex"
 N=$(wc -l < "$WORK/image.hex")
 
+# Disassemble, so the committed file shows instructions rather than 155 opaque words. The words
+# are reassembled from objdump's own little-endian byte columns and then checked against the
+# binary objcopy produced: two routes to the same image, and a disagreement means the listing
+# describes something other than what Lean will execute.
+"$LLVM/bin/llvm-objdump" -d "$WORK/image.o" > "$WORK/image.dis"
+awk '$1 ~ /^[0-9a-f]+:$/ && NF >= 6 {
+       addr = $1; sub(/:$/, "", addr)
+       text = $6
+       for (i = 7; i <= NF; i++) text = text " " $i
+       printf "%s\t%s%s%s%s\t%s\n", addr, $5, $4, $3, $2, text
+       next
+     }
+     NF == 2 && $2 ~ /^<.*>:$/ { lbl = $2; sub(/^</, "", lbl); sub(/>:$/, "", lbl)
+                                 printf "\t\tLABEL %s\n", lbl }' \
+  "$WORK/image.dis" > "$WORK/image.lst"
+
+awk -F'\t' '$1 != "" {print $2}' "$WORK/image.lst" > "$WORK/image.fromdis"
+if ! diff -q "$WORK/image.hex" "$WORK/image.fromdis" > /dev/null; then
+  echo "veirblur.sh: disassembly and binary disagree on the instruction words" >&2
+  diff "$WORK/image.hex" "$WORK/image.fromdis" | head >&2
+  exit 1
+fi
+
 { sed -n '2,6p' "$ROOT/scripts/veirblur.sh" | sed 's/^# /-- /; s/^#$/--/'
   cat <<EOF
 
@@ -111,12 +134,17 @@ $(( N - 5 ))-instruction \`blur\` itself, and a halt.
 
 namespace CircuitHdl
 
-/-- The instruction image, one word per entry, as \`RiscvModel.fetch\` indexes it. -/
+/-- The instruction image, one word per entry, as \`RiscvModel.fetch\` indexes it.
+
+The disassembly beside each word is \`llvm-objdump\`'s, and is a comment: Lean reads the words.
+A byte offset rather than a word index labels each line, since that is what the branch targets
+in the listing are expressed in. -/
 def veirBlurProgram : List (BitVec 32) := [
 EOF
-  awk -v n="$N" '{printf "%s0x%s", (NR%6==1 ? "  " : " "), $1
-                  if (NR < n) printf ","
-                  if (NR%6==0) printf "\n"} END{if (n%6) printf "\n"}' "$WORK/image.hex"
+  awk -F'\t' -v n="$N" '
+    $1 == "" { printf "  -- %s:\n", substr($3, 7); next }
+    { k++
+      printf "  0x%s%s  -- %3s  %s\n", $2, (k < n ? "," : " "), $1, $3 }' "$WORK/image.lst"
   printf '  ]\n\nend CircuitHdl\n'
 } > "$WORK/BlurVeirProgram.lean"
 
