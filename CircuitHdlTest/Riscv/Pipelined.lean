@@ -141,13 +141,18 @@ a mismatch. Ticks on which nothing retires contribute nothing to the list, so it
 number of instructions the design believes it executed -- which is itself a thing worth
 comparing, and a pipeline that retired a flushed instruction would be caught by the count before
 any value was examined. -/
-private def retireTraceAt (s : Sim) (prog : List (BitVec 32)) (n : Nat) :
+private def retireTraceAt (s : Sim) (prog : List (BitVec 32)) (n : Nat) (stale : Nat := 0) :
     Option (List (Nat × Retire) × List Nat) :=
-  go s.init (List.replicate dmemWords 0) 0 0 0 n
+  go s.init [List.replicate dmemWords 0] 0 0 0 n
 where
-  go (σ : s.Rep) (mem : List (BitVec 64)) (prevI prevD tick : Nat) :
+  -- `hist` is the memory now, then one tick ago, and so on. A read is answered from
+  -- `hist[stale]`, so `stale = 0` is a memory that publishes a write immediately and anything
+  -- larger is one that lags. The lag exists for `CircuitHdlTest/Riscv/MemoryOrder.lean`, whose
+  -- sequential-consistency family needs a way to fail; `stale = 0` is what every other caller
+  -- gets and what the design is entitled to assume.
+  go (σ : s.Rep) (hist : List (List (BitVec 64))) (prevI prevD tick : Nat) :
       Nat → Option (List (Nat × Retire) × List Nat)
-    | 0 => some ([], mem.map (·.toNat))
+    | 0 => some ([], (hist.headD []).map (·.toNat))
     | k + 1 => do
         -- Answer the addresses presented on the previous tick, which is what a synchronous
         -- memory does. At the first tick there is no previous address; the core is still in
@@ -155,7 +160,7 @@ where
         let instr := RiscvModel.fetch prog (BitVec.ofNat 64 prevI)
         let drive : State :=
           [ (`instr, Value.ofNat 32 instr.toNat),
-            (`drdata, Value.ofNat 64 (mem.getD prevD 0).toNat),
+            (`drdata, Value.ofNat 64 ((hist.getD stale (hist.headD [])).getD prevD 0).toNat),
             (`rst, Value.ofNat 1 0) ]
         -- What the core is presenting *during* this tick, to be answered on the next one, and
         -- what retires at this tick's edge. All of it is read from `σ` without settling first:
@@ -170,6 +175,7 @@ where
         guard (s.ok σ')
         -- A store commits at the edge of the tick its address is presented, so the word is in
         -- place for any read answered from the next tick onwards.
+        let mem := hist.headD []
         let mem' := if dwrite == 1 then mem.set idx (BitVec.ofNat 64 dwdata) else mem
         -- `mw_valid` and `mw_pc` are read **before** the edge: the MEM/WB register then holds
         -- the instruction about to retire, and after the edge it already holds the next one.
@@ -179,7 +185,7 @@ where
         let valid ← q.valueOf? `mw_valid
         let rpc ← q.valueOf? `mw_pc
         let q' := s.query σ'
-        let (rest, finalMem) ← go σ' mem' iaddr idx (tick + 1) k
+        let (rest, finalMem) ← go σ' ((mem' :: hist).take (stale + 1)) iaddr idx (tick + 1) k
         if valid == 1 then
           let regs ← q'.memOf? `x
           return ((tick, { pc := rpc, regs := regs }) :: rest, finalMem)
@@ -187,9 +193,9 @@ where
           return (rest, finalMem)
 
 /-- The retirements without their ticks, which is what the comparison wants. -/
-private def retireTrace (s : Sim) (prog : List (BitVec 32)) (n : Nat) :
+private def retireTrace (s : Sim) (prog : List (BitVec 32)) (n : Nat) (stale : Nat := 0) :
     Option (List Retire × List Nat) :=
-  (retireTraceAt s prog n).map (fun (rs, mem) => (rs.map Prod.snd, mem))
+  (retireTraceAt s prog n stale).map (fun (rs, mem) => (rs.map Prod.snd, mem))
 
 /-- The model's own retirement sequence over the same image: one entry per instruction, holding
 the program counter *before* the step and the registers after it. -/
@@ -227,9 +233,9 @@ private def firstDiff (got want : List Retire) : Option String :=
   go 0 got want
 
 /-- Run one program and say what happened, in a line naming itself. -/
-private def checkOne (s : Sim) (name : String) (prog : List (BitVec 32)) (instrs ticks : Nat) :
-    String :=
-  match retireTrace s prog ticks with
+def checkOne (s : Sim) (name : String) (prog : List (BitVec 32)) (instrs ticks : Nat)
+    (stale : Nat := 0) : String :=
+  match retireTrace s prog ticks stale with
   | none => s!"{name}: simulation failed"
   | some (got, mem) =>
       -- A retirement past the end of the program is the all-zero word executing as a no-op that
@@ -241,6 +247,15 @@ private def checkOne (s : Sim) (name : String) (prog : List (BitVec 32)) (instrs
           if got.length < instrs then s!"{name}: only {got.length} retirements"
           else if mem != modelMem prog instrs then s!"{name}: memory differs"
           else s!"{name}: ok"
+
+/-- Does this design retire exactly what the model says, over this program?
+
+The boolean form of `checkOne`, for callers running a *family* of programs rather than a named
+handful: `CircuitHdlTest/Riscv/MemoryOrder.lean` checks hundreds and wants to count failures
+rather than read seven lines. -/
+def agreesWithModel (s : Sim) (prog : List (BitVec 32)) (instrs ticks : Nat)
+    (stale : Nat := 0) : Bool :=
+  checkOne s "x" prog instrs ticks stale == "x: ok"
 
 /-- Each program with the number of its own instructions that must retire, and a tick budget
 that carries the last of them out of WB. A five-stage pipeline needs four ticks beyond the last

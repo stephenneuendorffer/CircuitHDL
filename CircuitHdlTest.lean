@@ -37,6 +37,7 @@ import CircuitHdlTest.Riscv.Model
 import CircuitHdlTest.Riscv.Programs
 import CircuitHdlTest.Riscv.Hazard
 import CircuitHdlTest.Riscv.Pipelined
+import CircuitHdlTest.Riscv.MemoryOrder
 import CircuitHdlTest.Riscv
 
 /-!

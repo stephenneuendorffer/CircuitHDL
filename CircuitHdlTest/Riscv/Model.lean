@@ -88,6 +88,39 @@ def writeReg (s : RiscvModel) (i : Nat) (v : BitVec 64) : RiscvModel :=
 /-- The word index a computed address selects: bits 8..3, which is the core's truncation. -/
 def wordAt (addr : BitVec 64) : Nat := (addr.extractLsb 8 3).toNat
 
+/-! ### The memory is sequentially consistent, and here is what that means
+
+`mem` is a flat list written by `set` and read by `getD`, which is the simplest sequentially
+consistent memory there is: one hart, no buffering, no reordering, a read answered by the most
+recent write. That is worth *stating* rather than leaving implicit, because every comparison
+of a design against this machine is read as "the design respects sequential consistency", and
+without these two theorems it only says "the design agrees with some list operations".
+
+They are deliberately small. The content is not their difficulty, it is that they are the
+written-down meaning of the guarantee the rest of the package leans on. -/
+
+/-- Six bits of address select sixty-four words, so an index is always in range and neither
+theorem below needs a bounds hypothesis the caller could fail to discharge. -/
+theorem wordAt_lt (a : BitVec 64) : wordAt a < 64 := (a.extractLsb 8 3).isLt
+
+/-- **A load returns what the most recent store to that address wrote.** -/
+theorem mem_store_then_load (m : List (BitVec 64)) (a v : BitVec 64) (h : m.length = 64) :
+    (m.set (wordAt a) v).getD (wordAt a) 0 = v := by
+  have hlt : wordAt a < m.length := by rw [h]; exact wordAt_lt a
+  simp [List.getD, hlt]
+
+/-- **And a store to one address leaves every other address alone**, which is the half that
+makes the first one useful: without it a memory could answer every read with the last value
+written anywhere and still satisfy store-then-load. -/
+theorem mem_store_other (m : List (BitVec 64)) (a b v : BitVec 64) (hne : wordAt a ≠ wordAt b) :
+    (m.set (wordAt a) v).getD (wordAt b) 0 = m.getD (wordAt b) 0 := by
+  simp [List.getD, List.getElem?_set_ne, hne]
+
+/-- A store leaves the memory the same length, so `mem_store_then_load`'s hypothesis survives
+any number of stores and the guarantee composes along an execution. -/
+theorem mem_set_length (m : List (BitVec 64)) (a v : BitVec 64) :
+    (m.set (wordAt a) v).length = m.length := by simp
+
 /-- One instruction. The decode is written out here rather than shared with the design -- that is
 the whole point -- while every arithmetic result comes from `Veir.Data.RISCV`.
 

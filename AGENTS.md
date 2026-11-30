@@ -1654,6 +1654,65 @@ under inside a parallel `lake test`, which is the queueing artifact in the other
 `CircuitHdlTest/Riscv/Programs.lean` holds the encoders and the programs, shared by both cores
 so the two results are over one instruction stream rather than two that happen to share names.
 
+### What the processor owes a memory model
+
+Every other result about the cores is per-instruction over all inputs, or whole-machine over
+named programs. Neither says anything about memory *ordering*, and adding `amocas.d` made the
+gap concrete.
+
+**No new memory model was written, and none was needed.** `RiscvModel.mem` is already
+sequentially consistent -- a flat list, `set` and `getD`, one hart, no buffering, no
+reordering. What was missing is the guarantee stated, so `CircuitHdlTest/Riscv/Model.lean`
+carries `mem_store_then_load` and `mem_store_other` as kernel theorems (`propext` alone;
+`wordAt_lt` needs no axioms at all, since six bits of address select sixty-four words and the
+bound is `BitVec.isLt`). Without them "the design agrees with `RiscvModel`" says only that it
+agrees with some list operations; with them it says the design respects sequential
+consistency, because the thing it agrees with provably does. **The second theorem is the one
+that makes the first useful** -- a memory answering every read with the last value written
+anywhere would satisfy store-then-load alone.
+
+`CircuitHdlTest/Riscv/MemoryOrder.lean` is the processor half, and is a **property module
+covering both cores rather than the mirror of a source module** -- the one-test-module-per-
+source-module convention does not apply to it.
+
+- **The five-stage core cannot violate the write-to-read hazard**, structurally: memory is
+  reached only from MEM, instructions traverse MEM in program order, the port is single, and
+  there is no store buffer for a load to run ahead of. The obligation stops being structural
+  the moment a design issues two memory operations in a cycle, which is what the three-issue
+  core's `riscvIssue` forbids and where this machinery will be paid for.
+- **The family is every interleaving of four memory operations** over two addresses and two
+  values, 256 programs, following `allSchedules`'s idiom of enumerating a bounded family rather
+  than choosing members by taste. Two details earn their place: both values reach the same
+  address, or a load could return a stale word indistinguishably; and each load writes a
+  register fixed by its slot, or a second load would overwrite the first and only the last
+  would be compared.
+- **The control is a lagging memory**, not a mutated design, because no cheap mutation of this
+  design can violate the ordering. `retireTrace` takes a `stale` parameter answering reads from
+  the memory as of some ticks earlier, defaulting to 0.
+
+Two measurements worth keeping:
+
+- **One tick of lag changes nothing -- 0 of 64.** That is a fact about the design, not a weak
+  control: a store commits in MEM and the load behind it is answered two ticks later, so there
+  is a tick of slack before a slow memory is observable.
+- **Two ticks fails 14 of 64**, a shade over a fifth. A family where one member caught it would
+  be mostly wasted and one where all of them did could be smaller; this is the shape to aim for
+  when sizing the next such family.
+
+The controls run over the three-operation family, 64 members, where the correctness claim runs
+over the four-operation one, 256. Running the controls over the full family tripled the module
+to 107 s and made it the slowest in the suite for no extra information; at 64 it is **66.4 s**
+measured serially under `taskset -c 12`.
+
+What is **not** established is sequential consistency on an unbounded program. That needs a
+statement about the design's behaviour over time, and nothing here reasons that way yet: every
+result is per-tick symbolic or bounded execution. Reducing `Sim.stepClock` symbolically is
+settle-edge-settle over 92 statements plus two flattened ALUs, where the ALU's *sixteen* cost
+12.9 s, so an induction with that in the step case is not plausible. The tractable shape is an
+induction over a *model* of the pipeline with sequence-numbered instructions, in
+`CircuitHdl/SelectChain.lean`'s arrangement -- a theorem about a model of the thing, with a
+conformance check closing the gap -- and it is not attempted yet.
+
 ### Reaching past veir to the Sail model
 
 Both RISC-V results are stated against `../veir`'s `Veir/Data/RISCV`, which *documents* itself as
