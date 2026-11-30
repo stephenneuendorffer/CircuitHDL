@@ -127,6 +127,21 @@ RUN mkdir -p ${ELAN_HOME} && \
     rm /tmp/elan-init.sh && \
     chmod -R a+rwX ${ELAN_HOME}
 
+# An LLVM that can generate RISC-V, for `scripts/veirblur.sh`.
+#
+# The CIRCT release carries its own `llc`, `llvm-mc` and `llvm-objcopy`, and **none of them is
+# usable here**: that LLVM is configured with the X86 target alone, so `llc --version` lists
+# `x86` and `x86-64` and nothing else, and a `-mtriple=riscv64` invocation has no backend to
+# reach. Noble's packaged LLVM is built with every official target, which is the whole reason
+# for the extra package. `clang` alone does not suffice either -- the input at that point in the
+# chain is MIR, which only `llc -x mir` reads.
+#
+# Pinned to 18, the version noble ships, so `LLVM_BIN` names one directory rather than whichever
+# LLVM a later base image happens to default to.
+RUN apt-get update && apt-get install -y --no-install-recommends llvm-18 \
+    && rm -rf /var/lib/apt/lists/*
+ENV LLVM_BIN=/usr/lib/llvm-18/bin
+
 # A build-time gate rather than a comment claiming the image works. Each line below is one of the
 # things this container exists to provide, so a release that moves its layout, an elan that ignores
 # ELAN_HOME, or a base image that cannot load the binaries fails `docker build` here instead of
@@ -134,6 +149,8 @@ RUN mkdir -p ${ELAN_HOME} && \
 RUN set -eux; \
     circt-verilog --version; \
     firtool --version; \
+    test -x "${LLVM_BIN}/llc"; \
+    "${LLVM_BIN}/llc" --version | grep -q riscv64; \
     test -x "${CIRCT_BIN}/arcilator"; \
     test -x "${CIRCT_BIN}/circt-opt"; \
     test -x "${CIRCT_BIN}/circt-lec"; \

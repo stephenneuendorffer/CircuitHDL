@@ -1808,9 +1808,25 @@ so nothing depends on an instruction count written by hand.
 `veir-opt -p=riscv` for instruction selection, LLVM's allocator for registers -- from the
 LLVM-dialect MLIR `scripts/genblur.py` emits, and writes the words into
 `CircuitHdlTest/Riscv/BlurVeirProgram.lean`. That file is a committed build product for the
-reason the FIRRTL `.mlir` files are: neither VeIR's compiler binaries nor LLVM 15 can be assumed
-present, and `lake test` has to work against a bare toolchain. It can therefore go stale; run
-the script after touching the generator. Not part of `lake test`, same reason as `arccheck.sh`.
+reason the FIRRTL `.mlir` files are: neither VeIR's compiler binaries nor an LLVM that targets
+RISC-V can be assumed present, and `lake test` has to work against a bare toolchain. It can
+therefore go stale; run the script after touching the generator. Not part of `lake test`, same
+reason as `arccheck.sh`.
+
+**The LLVM half runs in the devcontainer**, through docker when invoked from the host, which is
+the arrangement `scripts/verilog.sh` already uses. Two nearer candidates fail for reasons worth
+knowing. The CIRCT release ships its own `llc`, `llvm-mc` and `llvm-objdump`, and all three are
+configured with the **X86 target alone** -- `llc --version` lists `x86` and `x86-64`, so a
+`-mtriple=riscv64` invocation has no backend to reach, which is why the script names
+`${LLVM_BIN}` explicitly rather than taking the tools off PATH inside the container. And the
+host's own packaged LLVM does target RISC-V, but pinning a committed artefact to whatever one
+host's distribution ships makes it unreproducible anywhere else. `clang` cannot stand in for `llc`:
+the input at that point is MIR.
+
+**The LLVM version is not load-bearing for the output**: 15 and 18 produce byte-identical
+images, all 155 words. What does move between versions is spelling, so the script pins
+`--no-print-imm-hex` on `llvm-objdump`, whose default changed to hex, and the committed listing
+therefore survives a toolchain bump unchanged.
 
 **What is third-party is the compilation, not the algorithm.** The loop nest, the nine taps and
 the clamping are ours either way. This stands to the hand-written program as
@@ -1835,15 +1851,24 @@ Two attempts at one program in one instruction set, landing **within 1.5%** -- w
 says the hundredfold gap against the datapath is a property of the problem and the ISA rather
 than of either attempt. Both retire at a shade over nine instructions every ten cycles.
 
-Three things about the backend cost time, each recorded at length in `scripts/veirblur.sh`:
+Four things about the backend cost time, each recorded at length in `scripts/veirblur.sh`:
 
-- **`llvm.select` lowers to `CZERO_EQZ`**, which is the Zicond extension, and no flag selects
-  the target features. LLVM 15 does not know the instruction and RV64I does not have it. The
-  generator writes its four clamps as `llvm.zext` of an `icmp` instead, which the backend turns
-  into `xor`/`sltiu`. Had no branchless spelling been available the comparison would have been
-  between two clamp *strategies* rather than two codegens.
+- **`llvm.select` lowers to `CZERO_EQZ`**, from the Zicond extension, and no flag selects the
+  target features -- `veir2mir` emits `+zicond` among them, so LLVM 18 assembles the instruction
+  without complaint. **The reason to avoid it is `riscvPipelined`, not the toolchain**: the core
+  implements RV64I, decodes no Zicond opcode, and would advance past the instruction as an
+  unimplemented one. The generator writes its four clamps as `llvm.zext` of an `icmp` instead,
+  which lowers to `xor`/`sltiu`. Had no branchless spelling been available the comparison would
+  have been between two clamp *strategies* rather than two codegens.
 - **`-p=riscv` stops before register allocation**, so LLVM's `llc` finishes the job over eight
-  explicitly named passes. llvm-15 spells several of them differently from later releases.
+  explicitly named passes. Pass names drift between LLVM releases -- the coalescer is
+  `register-coalescer` here and was `simple-register-coalescing` as recently as 15 -- and an
+  unknown `-run-pass` name is a hard error rather than a skipped pass.
+- **Two assembler directives have to be stripped** before the halt is appended, and each
+  produced a wrong image rather than an error: `.section ".note.GNU-stack"`, after which an
+  appended halt is dropped by `--only-section=.text`, leaving an image that runs off its own
+  end; and `.option push`, which precedes the `blur:` label while its `pop` follows the body, so
+  an extraction starting at the label takes an unmatched `pop`.
 - **Block argument names must be unique module-wide**, not merely per block.
 
 `Tools/vcc`'s C front end is not reachable here -- it wants `mlir-translate` and `mlir-opt`,
