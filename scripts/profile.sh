@@ -44,6 +44,15 @@ cd "$(dirname "$0")/.."
 out=build/profile
 mkdir -p "$out"
 
+# **Refresh the shared objects before measuring.** The dynlibs below are what `#eval` and
+# `native_decide` actually execute, and `lake build <lib>` builds the oleans without necessarily
+# rebuilding them -- the `:shared` facet is a separate target. A stale `.so` beside a current
+# olean makes this script run hour-old compiled code against freshly elaborated source, which
+# produced a `#guard_msgs` FAILED on a module `lake test` passes: the olean knew about two new
+# programs and the shared object did not. The failure is loud, but the opposite -- a stale
+# object agreeing with a stale expectation -- would not be.
+lake build CircuitHdl:shared CircuitHdlTest:shared >/dev/null
+
 LEAN_PATH="$(lake env printenv LEAN_PATH)"
 export LEAN_PATH
 LEAN="$(lake env which lean)"

@@ -39,6 +39,10 @@ pinned directly in `CircuitHdlTest/Riscv.lean` instead:
   to report a refusal;
 - **`x0` reads as zero** including on the cycle a write is addressed to it.
 
+`amocas.d` is the one instruction here outside RV64I, and the one whose second description
+could most plausibly differ from the first. `CircuitHdlTest/Riscv.lean` enumerates the corners
+and says which of them a comparison of architectural state can see.
+
 The first of those is no longer a decision of the *core's*. The core emits a whole 64-bit address
 on `daddr` and has no memory, so the truncation is shared between `wordAt` below and the sixty-four
 word memory `CircuitHdlTest/Riscv.lean` attaches -- which is why `wordAt` is public rather than
@@ -157,6 +161,24 @@ def step (s : RiscvModel) (instr : BitVec 32) : RiscvModel :=
   | 0x23 =>
       let addr := (RISCV.addi immS a).val
       { s with mem := s.mem.set (wordAt addr) b.val, pc := next }
+  -- `amocas.d rd, rs2, (rs1)`, from Zacas. Written from the ISA rather than from the design,
+  -- as everything else here is, and the three decisions worth naming are the three a second
+  -- description could make differently:
+  --
+  --  * the comparand is the value `rd` holds **before** the instruction, so the read of `rd`
+  --    precedes the write to it;
+  --  * the address is `rs1` with no offset -- the AMO encoding has no immediate, and the bits
+  --    an I-type immediate would occupy are the funct7 and `rs2` fields;
+  --  * a failed compare-and-swap leaves memory alone. Writing the loaded value back instead
+  --    would leave the same bytes in place and is indistinguishable here.
+  | 0x2F =>
+      if f3 == 3 && (instr.extractLsb 31 27).toNat == 5 then
+        let addr := a.val
+        let old := s.mem.getD (wordAt addr) 0
+        let s := if old == s.readReg rd then
+                   { s with mem := s.mem.set (wordAt addr) b.val } else s
+        { s.writeReg rd old with pc := next }
+      else { s with pc := next }
   -- An opcode this machine does not implement advances and changes nothing else, which is what
   -- the core does with one: every opcode test there is an equality, so none of them fires.
   | _ => { s with pc := next }

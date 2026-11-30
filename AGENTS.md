@@ -78,6 +78,14 @@ Two further traps cost time here, and each produces a result that reads as succe
   two, which reads as a spectacular improvement if the only thing recorded is the clock. A
   measurement that does not check for "Build completed successfully" has measured nothing; this
   produced a reported 43x speedup that was six builds failing in 4.4s each.
+- **A stale shared object outlives a current olean.** `lake build <lib>` builds the oleans;
+  the dynlibs are the `:shared` facet and are a separate target, so `.lake/build/lib/*.so` can
+  be an hour older than the `.olean` beside it. That matters because `#eval` and
+  `native_decide` execute the *compiled* code: `scripts/profile.sh` loads those objects and so
+  ran hour-old code against freshly elaborated source, reporting a `#guard_msgs` failure on a
+  module `lake test` passes -- the olean knew about two programs the shared object did not.
+  The script builds `:shared` first now. The loud direction is the lucky one: a stale object
+  agreeing with a stale expectation reports nothing.
 - **Deleting an olean does not force elaboration.** Lake replays the artifact and prints "Build
   completed successfully" either way, so checking for that string is still insufficient: require
   lake's own `✔ Built <module> (Ns)` line and reject `⚠ Replayed`. Measured, `Fifo/ShiftNetlist`
@@ -1468,6 +1476,38 @@ and leaves the tick to be found by hand.
 to watch for in a restructuring: `maddr` as `aluY[7:2]` had covered the address path, and with
 the address whole there is no slice to skew. All five of the surviving mutations were re-run
 after the change and still falsify exactly what they are recorded as falsifying.
+
+#### Compare-and-swap, and the one thing architectural state cannot show
+
+`amocas.d` from Zacas is the only instruction here outside RV64I, added because the Arm paper
+on ASL and herd7 (hal-04406399) found two descriptions of compare-and-swap disagreeing. Three
+things came out of adding it, and the first two were not the point of the exercise.
+
+- **It costs a third register read.** Zacas puts the comparand in `rd`, so the destination is
+  also a source and a core reading only `rs1` and `rs2` cannot execute the instruction. That is
+  the whole of its datapath cost; the core goes 71 statements to 74 and 660 lowered operations
+  to 737.
+- **It broke the testbench's memory protocol, silently.** `dwrite` had always been decided by
+  the instruction word and the register file, so the harness sampled it one settle after
+  driving `instr` and before driving `drdata`. Compare-and-swap is the first instruction with a
+  combinational path from `drdata` to `dwrite`, and the harness went on comparing the loaded
+  value against a word it had not yet supplied -- reporting that the design declined a swap it
+  had performed. The design was right. A tick is three phases now: settle, answer, settle,
+  step. What caught it was running two independently written descriptions against each other.
+- **Whether a failed swap writes is invisible in architectural state.** Measured: making the
+  access an unconditional read-modify-write -- write the loaded value back on failure -- leaves
+  *every* architectural check green, both report layers over nine programs comparing the
+  program counter, thirty-two registers and sixty-four memory words after every instruction.
+  The only line that moves is the `cas-writes` pin on the sequence of writes at the port.
+
+The observability is an accident of an unrelated decision: externalising the data memory, done
+to give the boundary a sane shape, is what put `dwrite` on a wire a testbench can watch.
+**It is still not the paper's result**, and the file says so. `RiscvModel` and the design are
+both ours, so the pin records what one description does rather than arbitrating between two.
+`Veir.Data.RISCV` cannot help -- it is a vendored copy of `opencompl/riscv-lean` carrying 102
+pure register-to-register functions and no memory instructions at all, and its own header says
+to stay consistent with those semantics. Sail's `Zacas` is the description that would settle
+it, and the lean-sail licence is what stops anything depending on it.
 
 **Three conventions the comparison cannot see**, because the two machines share them: the address
 truncated to bits 8..3 so the memory aliases every 512 bytes, an unimplemented opcode advancing

@@ -46,14 +46,25 @@ on identical instruction streams and the fetch is never what differs. The data s
 sixty-four word list threaded through the trace, read at `daddr` and written when `dwrite` says
 so.
 
-**A tick is therefore two phases**, and the reason is that both reads are combinational. The core
-computes `daddr` from `instr` and the register file during a settle, and the testbench cannot
-know what word to present on `drdata` until that settle has happened. So `Sim.settle` runs first
-with the instruction alone, the address is read out, and `Sim.stepClock` then takes the edge with
-`drdata` presented. No fixed point has to be solved for: `daddr`, `dwdata` and `dwrite` depend on
-`instr` and on the registers and on nothing that comes back from the memory, so settling once is
-enough. A design that computed its address from loaded data -- an indirect load in one cycle --
-would not have that property, and would need a memory that answers within the settle.
+**A tick is three phases**, and the reason is that both reads are combinational and one of them
+feeds the write. The core computes `daddr` from `instr` and the register file, so the testbench
+cannot know which word to present until a settle has happened; and `amocas.d` then decides
+`dwrite` by comparing that word against `rd`, so the write enable cannot be sampled until the
+word has been presented and the logic settled again. Settle, answer, settle, step.
+
+**The second of those phases arrived late, and nothing failed loudly when it was missing.**
+Before `amocas.d`, `daddr`, `dwdata` and `dwrite` were decided by the instruction word and the
+register file alone -- nothing came back from memory and influenced them -- so two phases
+sufficed and this header said so. Compare-and-swap is the first instruction here with a
+combinational path from `drdata` to `dwrite`, and it made that claim false. The testbench went
+on sampling `dwrite` before `drdata` had been driven, compared the loaded value against a word
+it had not yet supplied, and reported that the design declined a swap it had in fact performed.
+The design was right and the harness was wrong, and the only thing that said so was running two
+independently written descriptions of the instruction against each other.
+
+There is still no fixed point to solve: `daddr` depends on nothing the memory returns, so
+settle-answer-settle terminates. A design computing its *address* from loaded data would not
+have that property.
 -/
 
 namespace CircuitHdl
@@ -85,7 +96,7 @@ instances are flattened into this list, which is why it is an order of magnitude
 ALU's sixteen. -/
 def riscvSteps : List Stmt := (riscv.body.filter (!Process.isSequential ·)).flatMap Process.body
 
-#guard riscvSteps.length = 71
+#guard riscvSteps.length = 74
 
 -- **The settle order is source order**, so `Module.settleWith` runs exactly `riscvSteps`.
 --
@@ -156,14 +167,18 @@ where
         -- Phase one: settle, so the data port is driven and can be read.
         let σ1 := s.settle σ drive
         guard (s.ok σ1)
-        let q1 := s.query σ1
-        let daddr ← q1.valueOf? `daddr
-        let dwrite ← q1.valueOf? `dwrite
-        let dwdata ← q1.valueOf? `dwdata
+        let daddr ← (s.query σ1).valueOf? `daddr
         let idx := RiscvModel.wordAt (BitVec.ofNat 64 daddr)
-        -- Phase two: the edge, with the addressed word presented.
-        let σ' := s.stepClock `clk σ1
-          ((`drdata, Value.ofNat 64 (mem.getD idx 0).toNat) :: drive)
+        -- Phase two: settle again with the addressed word presented, **before** sampling the
+        -- write, because `amocas.d` decides `dwrite` by comparing that word against `rd`.
+        let answered : State := (`drdata, Value.ofNat 64 (mem.getD idx 0).toNat) :: drive
+        let σ2 := s.settle σ1 answered
+        guard (s.ok σ2)
+        let q2 := s.query σ2
+        let dwrite ← q2.valueOf? `dwrite
+        let dwdata ← q2.valueOf? `dwdata
+        -- Phase three: the edge.
+        let σ' := s.stepClock `clk σ2 answered
         guard (s.ok σ')
         let mem' := if dwrite == 1 then mem.set idx (BitVec.ofNat 64 dwdata) else mem
         let q' := s.query σ'
@@ -211,6 +226,8 @@ mem: ok
 branch: ok
 loaduse: ok
 fwdpri: ok
+cas: ok
+casalias: ok
 -/
 #guard_msgs in
 #eval IO.println (report riscv)
@@ -222,7 +239,7 @@ The same five programs, the same model, and `Veir.Netlist` underneath instead of
 evaluator result above is a result about an evaluator, and a lowering that emitted the wrong
 operation would leave it green.
 
-`riscv` lowers to 33 `seq.firreg`s and 660 operations -- smaller than the mesh's 7214, because an
+`riscv` lowers to 33 `seq.firreg`s and 737 operations -- smaller than the mesh's 7214, because an
 operation here is 64 bits wide where the mesh's are 13, and the register file is one `seq.firreg`
 per register rather than one per bit. A tick is correspondingly cheap, so the netlist runs the
 whole program set rather than a sample of it.
@@ -244,6 +261,8 @@ mem: ok
 branch: ok
 loaduse: ok
 fwdpri: ok
+cas: ok
+casalias: ok
 -/
 #guard_msgs in
 #eval IO.println (report riscvNet)
@@ -296,7 +315,7 @@ private def conventions : String :=
     , line "undefined-advances" (after riscv pUndef 2 [1]) (some (8, [7]))
     , line "x0-is-zero" (after riscv pZero 2 [0, 1]) (some (8, [0, 0]))
     , line "size" ((VeirBridge.of riscv).map (fun b => (b.info.regs.size, b.info.ops.size)))
-        (some (33, 660)) ]
+        (some (33, 737)) ]
 
 /--
 info: alias-512: ok
@@ -306,6 +325,95 @@ size: ok
 -/
 #guard_msgs in
 #eval IO.println conventions
+
+/-! ### What a compare-and-swap writes, and what the comparison cannot see
+
+Everything above compares *architectural state*: the program counter, the registers, the
+contents of memory. For `amocas.d` that is not the whole of the instruction's behaviour, and
+the gap is the one the Arm paper on ASL and herd7 found between two descriptions of the same
+compare-and-swap.
+
+**Whether a failed swap performs a write is invisible in architectural state.** The two
+readings -- leave memory alone, or write the loaded value straight back so the access is
+unconditionally a read-modify-write -- put identical bytes in identical places. No sequence of
+loads can distinguish them on one hart. They differ in the memory *model*, where a write is an
+event other harts can order against, and this package has one hart and no memory model.
+
+What it does have is an **external memory port**, and the question is answerable there: the
+design either asserts `dwrite` on the failing cycle or it does not. That observability is a
+consequence of taking the data memory out of the core, which was done for unrelated reasons.
+
+So the write trace is pinned directly rather than compared against the model, because
+`RiscvModel` has no opinion to compare with -- it holds memory contents, not memory events.
+
+**Measured.** Making the design read the other way -- `dwrite = isStore | isCas` with
+`dwdata = (isCas & ~casHit) ? drdata : rs2v`, so the access is unconditionally a
+read-modify-write -- leaves **every** architectural check green: both report layers, all nine
+programs, the program counter and thirty-two registers and sixty-four memory words compared
+after every instruction. The only behavioural line that moves is `cas-writes`, from
+`[(8, 90), (8, 123)]` to `[(8, 90), (8, 123), (8, 123)]`.
+
+Two things follow, and the second is the uncomfortable one:
+
+- the observability is an accident of an unrelated decision. Taking the data memory out of the
+  core, done to give the boundary a sane shape and to make a symbolic proof tractable, is what
+  put `dwrite` on a wire a testbench can watch. With the memory inside, the two readings would
+  be indistinguishable by anything in this package;
+- **`RiscvModel` and the design are both ours**, so this pair cannot reproduce the paper's
+  result, only its shape. The Arm paper's force came from two independently maintained
+  specifications disagreeing. Here the pin records what one description does; it does not
+  arbitrate between two. `Veir.Data.RISCV` cannot help -- it has no memory instructions at all
+  -- and Sail's `Zacas` can, which `scripts/sailgen.sh` could generate and the lean-sail licence
+  currently stops anything depending on.
+-/
+
+/-- Every word this run writes, as `(word index, value)` in order, which is strictly more than
+the memory contents record: a write of the value already present leaves no trace in the
+contents and one entry here. -/
+private def writeTrace (s : Sim) (prog : List (BitVec 32)) (n : Nat) : Option (List (Nat × Nat)) :=
+  go s.init (List.replicate dmemWords 0) n
+where
+  go (σ : s.Rep) (mem : List (BitVec 64)) : Nat → Option (List (Nat × Nat))
+    | 0 => some []
+    | k + 1 => do
+        let pc ← (s.query σ).valueOf? `iaddr
+        let instr := RiscvModel.fetch prog (BitVec.ofNat 64 pc)
+        let drive : State := [(`instr, Value.ofNat 32 instr.toNat), (`rst, Value.ofNat 1 0)]
+        let σ1 := s.settle σ drive
+        guard (s.ok σ1)
+        let daddr ← (s.query σ1).valueOf? `daddr
+        let idx := RiscvModel.wordAt (BitVec.ofNat 64 daddr)
+        let answered : State := (`drdata, Value.ofNat 64 (mem.getD idx 0).toNat) :: drive
+        let σ2 := s.settle σ1 answered
+        guard (s.ok σ2)
+        let dwrite ← (s.query σ2).valueOf? `dwrite
+        let dwdata ← (s.query σ2).valueOf? `dwdata
+        let σ' := s.stepClock `clk σ2 answered
+        guard (s.ok σ')
+        let mem' := if dwrite == 1 then mem.set idx (BitVec.ofNat 64 dwdata) else mem
+        let rest ← go σ' mem' k
+        return (if dwrite == 1 then (idx, dwdata) :: rest else rest)
+
+/-- `pCas` stores 90 at word 8, swaps it to 123, and then fails to swap it to 99.
+
+**Two writes, not three.** The third entry is the one a different reading of the instruction
+would produce, and the one no comparison of architectural state could ask about. -/
+private def casWrites : String :=
+  line "cas-writes" (writeTrace riscv pCas 11) (some [(8, 90), (8, 123)])
+
+/-- The aliasing program writes four times, and the third entry is the interesting one: it is
+`amocas x3, x3, (x1)` storing 123 where 123 already sits, so memory contents are identical
+either side of a write that definitely happened. -/
+private def casAliasWrites : String :=
+  line "casalias-writes" (writeTrace riscv pCasAlias 11)
+    (some [(8, 64), (8, 123), (8, 123), (9, 123)])
+
+/--
+info: cas-writes: ok
+casalias-writes: ok
+-/
+#guard_msgs in
+#eval IO.println (casWrites ++ "\n" ++ casAliasWrites)
 
 /-! ### Negative controls
 

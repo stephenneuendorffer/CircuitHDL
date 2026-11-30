@@ -80,6 +80,9 @@ def bge (rs1 rs2 : BitVec 5) (o : Int) : BitVec 32 := bT 5 rs1 rs2 (off o)
 def bltu (rs1 rs2 : BitVec 5) (o : Int) : BitVec 32 := bT 6 rs1 rs2 (off o)
 def bgeu (rs1 rs2 : BitVec 5) (o : Int) : BitVec 32 := bT 7 rs1 rs2 (off o)
 def ld (rd rs1 : BitVec 5) (imm : BitVec 12) : BitVec 32 := iT 0x03 3 rd rs1 imm
+/-- `amocas.d rd, rs2, (rs1)` from Zacas: funct5 `00101`, `aq` and `rl` clear, doubleword
+width. The comparand is whatever `rd` holds, which is why the operand order reads oddly. -/
+def amocas (rd rs2 rs1 : BitVec 5) : BitVec 32 := enc 0x14 rs2 rs1 3 rd 0x2F
 def sd (rs1 rs2 : BitVec 5) (imm : BitVec 12) : BitVec 32 := sT 3 rs1 rs2 imm
 
 -- Three encodings computable by hand from the ISA manual, so that a wrong encoder is caught here
@@ -150,11 +153,46 @@ must see 7 rather than 5, and `addR 3 1 0` the tick later must see 7 as well. -/
 def pFwdPriority : List (BitVec 32) :=
   [ addi 1 0 5, addi 1 0 7, addR 2 1 0, addR 3 1 0, addi 1 1 1, addR 4 1 0 ]
 
+/-- Compare-and-swap, succeeding and then failing.
+
+`x3` holds 90 and memory holds 90, so the first swap takes and leaves 123 behind; `x5` holds 90
+and memory now holds 123, so the second does not. Both write the *loaded* value to their
+destination, so `x3` ends at 90 and `x5` at 123 -- a failed compare-and-swap is still a load. -/
+def pCas : List (BitVec 32) :=
+  [ addi 1 0 0x40, addi 2 0 0x5A, sd 1 2 0,
+    addi 3 0 0x5A, addi 4 0 0x7B, amocas 3 4 1,
+    addi 5 0 0x5A, addi 6 0 0x63, amocas 5 6 1,
+    ld 7 1 0 ]
+
+/-- The three aliasing cases, which exist only because Zacas puts the comparand in `rd`.
+
+Each of the three succeeds, which took arranging: a failing swap exercises the aliasing far
+less, since nothing is written and the destination takes the loaded value either way.
+
+`sd x1, 0(x1)` first stores the address at the address, so `amocas x1, x4, (x1)` compares `x1`
+against a word equal to `x1` and takes. The destination is also the address register, so `x1`
+ends holding the value loaded from the address it used to name.
+
+`amocas x3, x3, (x1)` offers the comparand as the new value, so a success stores exactly what
+it compared -- **a write of the word already present**. Memory contents cannot record that one
+happened; the write trace can, which is the same observation the failing swap makes from the
+other side.
+
+`amocas x0, x4, (x1)` compares against zero and discards the loaded value, since `x0` absorbs
+the write-back. The swap happens because the word is still zero. -/
+def pCasAlias : List (BitVec 32) :=
+  [ addi 1 0 0x40, sd 1 1 0, addi 4 0 0x7B,
+    amocas 1 4 1,
+    addi 1 0 0x40, addi 3 0 0x7B, amocas 3 3 1,
+    addi 1 0 0x48, amocas 0 4 1,
+    ld 5 1 0 ]
+
 /-- Each program with a name and a tick count that carries it past its last instruction. -/
 def programs : List (String × List (BitVec 32) × Nat) :=
   [ ("arith", pArith, 23), ("loop", pLoop, 20), ("jump", pJump, 12),
     ("mem", pMem, 11), ("branch", pBranch, 14),
-    ("loaduse", pLoadUse, 9), ("fwdpri", pFwdPriority, 7) ]
+    ("loaduse", pLoadUse, 9), ("fwdpri", pFwdPriority, 7),
+    ("cas", pCas, 11), ("casalias", pCasAlias, 11) ]
 
 
 end RiscvPrograms

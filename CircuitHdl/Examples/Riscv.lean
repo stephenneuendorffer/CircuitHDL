@@ -166,6 +166,7 @@ module! riscv #[] (clk : 1, rst : 1, instr : 32, drdata : 64)
   wire isBr : 1;
   wire isLoad : 1;
   wire isStore : 1;
+  wire isCas : 1;
   assign isOp = opcode == 0x33;
   assign isOpImm = opcode == 0x13;
   assign isLui = opcode == 0x37;
@@ -175,6 +176,10 @@ module! riscv #[] (clk : 1, rst : 1, instr : 32, drdata : 64)
   assign isBr = opcode == 0x63;
   assign isLoad = opcode == 0x03;
   assign isStore = opcode == 0x23;
+  -- `amocas.d` from Zacas: the AMO opcode, doubleword width, and the funct5 that distinguishes
+  -- compare-and-swap from the other atomic memory operations. `instr[26:25]` is `aq`/`rl` and
+  -- is ignored -- a single hart with one memory port has nothing to order against.
+  assign isCas = (opcode == 0x2F) & (f3 == 3) & (instr[31:27] == 5);
 
   wire imm : 64;
   assign imm = isStore ? immS
@@ -183,11 +188,16 @@ module! riscv #[] (clk : 1, rst : 1, instr : 32, drdata : 64)
              : isBr ? immB
              : immI;
 
-  -- The two register reads: a multiplexer over the file apiece.
+  -- The register reads: a multiplexer over the file apiece. There are **three**, which is one
+  -- more than every other instruction needs and the whole of what `amocas.d` costs in the
+  -- datapath. Zacas puts the comparand in `rd`, so the destination register is also a source,
+  -- and a core reading only `rs1` and `rs2` cannot execute the instruction at all.
   wire rs1v : 64;
   wire rs2v : 64;
+  wire rdv : 64;
   assign rs1v = x[rs1];
   assign rs2v = x[rs2];
+  assign rdv = x[rd];
 
   -- The datapath ALU. `LUI` is `0 + immU` and `AUIPC` is `pc + immU`, so both reach the result
   -- through the adder rather than past it. Bit 30 of the instruction selects `sub` and `sra`
@@ -235,16 +245,32 @@ module! riscv #[] (clk : 1, rst : 1, instr : 32, drdata : 64)
   -- thing that distinguishes a tick that writes from one that does not. An internal memory
   -- needed a value on every tick and so wrote back what it had just read; a port needs an enable
   -- instead, which is one wire against two and says what it means.
-  assign daddr = aluY;
+  --
+  -- `amocas.d` addresses `rs1` with no offset, where a load or a store adds an immediate the
+  -- ALU has already folded in; the AMO encoding has no immediate field, so `immI` over those
+  -- bits is the funct7 and `rs2` fields read as a number and means nothing. Hence the
+  -- multiplexer on the address rather than a third arm inside the ALU.
+  assign daddr = isCas ? rs1v : aluY;
   assign dwdata = rs2v;
-  assign dwrite = isStore;
+
+  -- Whether the swap happens. The comparison is against `rdv`, the value the register file
+  -- holds for `rd` *before* this instruction writes it, which is the subtle part of Zacas: `rd`
+  -- is read and written by one instruction and the read must win.
+  wire casHit : 1;
+  assign casHit = drdata == rdv;
+
+  -- **A failed compare-and-swap performs no write.** The alternative reading -- write the
+  -- loaded value straight back, so the access is unconditionally a read-modify-write -- leaves
+  -- memory holding exactly the same bytes and is invisible to any comparison of architectural
+  -- state. It is visible here, on this wire, because the memory is outside the core.
+  assign dwrite = isStore | (isCas & casHit);
 
   -- What is written back, and whether anything is. A branch and a store write no register, and
   -- an opcode this core does not implement writes none either.
   wire wbval : 64;
   wire we : 1;
-  assign wbval = isLoad ? drdata : ((isJal | isJalr) ? pcPlus4 : aluY);
-  assign we = isOp | isOpImm | isLui | isAuipc | isJal | isJalr | isLoad;
+  assign wbval = (isLoad | isCas) ? drdata : ((isJal | isJalr) ? pcPlus4 : aluY);
+  assign we = isOp | isOpImm | isLui | isAuipc | isJal | isJalr | isLoad | isCas;
 
   always @(posedge clk) {
     assign pcr = rst ? 0 : nextPc;
