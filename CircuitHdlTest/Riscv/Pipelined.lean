@@ -257,13 +257,46 @@ def agreesWithModel (s : Sim) (prog : List (BitVec 32)) (instrs ticks : Nat)
     (stale : Nat := 0) : Bool :=
   checkOne s "x" prog instrs ticks stale == "x: ok"
 
-/-- Each program with the number of its own instructions that must retire, and a tick budget
-that carries the last of them out of WB. A five-stage pipeline needs four ticks beyond the last
-fetch to drain, plus one per stall and two per taken branch. -/
+/-! ### Which programs this core runs, and which it cannot
+
+`CircuitHdlTest/Riscv/Programs.lean` exists so both cores are driven from one instruction
+stream. That only works if the lists cannot drift apart, and they did: the shared module grew
+two compare-and-swap programs and this one kept its seven, so the five-stage core's failure to
+implement `amocas.d` went unnoticed. Measured after the fact -- `checkOne riscvPipelined "cas"
+pCas 10 28` reports `retire 8 x5 90 against 123`, the model swapping where the core treats the
+AMO opcode as unimplemented and advances.
+
+So the list is **derived** now. A program is run if it has a budget and skipped if it is named
+in `excluded` with a reason, and the guard below refuses anything that is neither. Adding a
+program to the shared module without deciding which it is no longer compiles. -/
+
+/-- What each program costs the five-stage core: instructions that must retire, and a tick
+budget carrying the last of them out of WB. Four ticks beyond the last fetch to drain, plus one
+per stall and two per taken branch. -/
+private def budgets : List (String × Nat × Nat) :=
+  [ ("arith", 22, 32), ("loop", 19, 44), ("jump", 5, 24),
+    ("mem", 10, 24), ("branch", 13, 40),
+    ("loaduse", 8, 24), ("fwdpri", 6, 20) ]
+
+/-- Programs this core cannot run, and why. **This is a statement about the design, not about
+the test**: `amocas.d` is a read-modify-write whose comparison depends on the loaded word, and
+with a synchronous memory the word arrives in WB while the write port is driven from EX/MEM --
+there is no cycle in which the core both knows the result of the comparison and can present a
+write. Supporting it needs a multi-cycle MEM stage, a third register read for the comparand,
+and a third forwarding path to feed it. -/
+private def excluded : List (String × String) :=
+  [ ("cas", "amocas.d: no multi-cycle MEM stage, so no atomics"),
+    ("casalias", "amocas.d: no multi-cycle MEM stage, so no atomics") ]
+
 private def runs : List (String × List (BitVec 32) × Nat × Nat) :=
-  [ ("arith", pArith, 22, 32), ("loop", pLoop, 19, 44), ("jump", pJump, 5, 24),
-    ("mem", pMem, 10, 24), ("branch", pBranch, 13, 40),
-    ("loaduse", pLoadUse, 8, 24), ("fwdpri", pFwdPriority, 6, 20) ]
+  programs.filterMap fun (name, prog, _) =>
+    (budgets.find? (·.1 == name)).map fun (_, i, t) => (name, prog, i, t)
+
+-- Every shared program is either run here or explicitly excluded, so a new one cannot be
+-- silently dropped. Breaking this is what the two compare-and-swap programs did.
+#guard programs.all fun (name, _, _) =>
+  budgets.any (·.1 == name) || excluded.any (·.1 == name)
+#guard runs.length + excluded.length = programs.length
 
 private def report (s : Sim) : String :=
   String.intercalate "\n" (runs.map fun (name, prog, instrs, ticks) =>
