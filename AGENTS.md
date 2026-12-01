@@ -1894,15 +1894,25 @@ the next. Taking the step as `edge` after `settle` is an equality rather than a 
 it clears that wall: with the thirty-one `DivOn` fields stubbed out, the reduction completes in
 **32 s with no errors**.
 
-**So the fields are the entire cost, and the cause is `State.apply`.**
-`Stmt.execNonBlockingList` builds `pending` as a chain of `set`s on `[]`, and `apply` folds
-over `pending` *as a list* -- the fold has nothing to walk until `setCell` reduces that chain
-to cons cells, and until then `get?` on the post-tick state does not reduce at all. Admitting
-`State.setCell` to the simp set does not rescue it: 3 m 49 s, same 4,000,000 heartbeats.
+**So the fields are the entire cost. The first diagnosis of why was wrong and is worth
+recording as such.** It blamed `State.apply` folding over a `set`-chain `setCell` had not
+reduced, and an `apply_set` / `apply_nil` pair was written and proved to fix it -- correctly,
+by `List.foldl_append`, since `setCell` appends a fresh name. Then reading the goal showed
+`apply` already reduces: the post-tick state is a plain **twenty-four deep `set` chain** on
+`σ`, thirteen wires from the settle and eleven registers from the edge, and the field goal is
+exactly `(chain).get? x = .ok v`. The two lemmas are sound and unnecessary, and are not
+committed.
 
-The next step is an API rather than a bigger budget: `get?_apply_self` and `get?_apply_ne`
-beside the existing `get?_set_self` and `get?_set_ne`, so each field is one rewrite instead of
-a reduction. They belong in `CircuitHdl/Semantics.lean` with the other two.
+**What fails is `simp` finishing a chain that deep.** `get?_set_ne` fires on a two-deep chain
+three different ways -- `simp`, `simp only`, explicit `rw` with `decide`. On the real goal
+plain `simp` walks part of the chain and stops half way, while `simp only [get?_set_ne]`
+reports *no progress at all*, which says the side-condition discharger gives up somewhere the
+default set papers over.
+
+So the next step is a targeted rewrite rather than a search: `rw [State.get?_set_ne _ _ _ _
+(by decide)]` iterated, or one lemma reading `get?` through a chain of distinct names proved
+once by induction, so a field costs a fixed number of rewrites instead of a simp set finding
+its own way through a term carrying sixty-four-bit values in every cell.
 
 **Two process notes, since both cost more than the bug did.** A reduction that has not
 finished in a few minutes where a comparable one took twenty seconds is *stuck*, not slow --

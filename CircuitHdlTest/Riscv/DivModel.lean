@@ -428,18 +428,26 @@ settle of the next. Taking the step as `edge` after `settle` is an equality rath
 weakening, and it clears that wall: with the thirty-one `DivOn` fields stubbed out, the
 reduction completes in **32 s with no errors**, so it is both affordable and right.
 
-**The fields are the whole cost**, and the reason is specific. `Stmt.execNonBlockingList`
-builds `pending` as a chain of `set`s on `[]`, and `State.apply` folds over `pending` *as a
-list* -- so the fold has nothing to walk until `setCell` reduces the chain to literal cons
-cells, and until it does, `get?` on the post-tick state cannot reduce at all. Letting
-`State.setCell` into the simp set does not rescue it either: 3 m 49 s and the same
-4,000,000 heartbeats.
+**The fields are the whole cost, and `State.apply` is not the reason** -- an earlier note here
+said it was and was wrong. Reading the goal rather than theorising about it shows `apply`
+already reduces: the post-tick state is a plain twenty-four deep `set` chain on `σ`, thirteen
+wires from the settle and eleven registers from the edge, and the field goal is exactly
+`(chain).get? x = .ok v`.
 
-What it wants is an API rather than a bigger budget -- `get?_apply_self` and `get?_apply_ne`
-beside the existing `get?_set_self` and `get?_set_ne`, proved once about reading through an
-`apply`, so that each of the thirty-one fields is one rewrite instead of a reduction. That is
-the next step, and it belongs in `CircuitHdl/Semantics.lean` with the other two rather than
-here. -/
+Two `apply` lemmas were written and proved before that was checked -- `apply_set`, which turns
+`σ.apply (p.set x v)` into `(σ.apply p).set x v` by `List.foldl_append` since `setCell`
+appends a fresh name, and `apply_nil`. Both hold and neither is needed. They are not committed.
+
+**What actually fails is `simp` finishing a twenty-four deep chain.** `get?_set_ne` fires
+perfectly on a two-deep one -- checked three ways, by `simp`, by `simp only` and by explicit
+`rw` with `decide` -- and on the real goal plain `simp` walks part of the chain and stops with
+it half consumed. `simp only [get?_set_ne]` reports no progress at all, which is the tell:
+the discharger is giving up on the side condition somewhere the default set papers over.
+
+So the next step is a targeted rewrite rather than a search -- `rw [State.get?_set_ne _ _ _ _
+(by decide)]` iterated, or one lemma reading `get?` through a chain of distinct names proved
+once by induction. Each field is then a fixed number of rewrites instead of a simp set left to
+find its own way through a term with sixty-four-bit values in every cell. -/
 
 /-- One tick of the design's datapath, on the register pair alone. -/
 def hwStep (dvsrv : BitVec 65) (p : BitVec 64 × BitVec 65) : BitVec 64 × BitVec 65 :=
