@@ -84,8 +84,11 @@ Two further traps cost time here, and each produces a result that reads as succe
   `native_decide` execute the *compiled* code: `scripts/profile.sh` loads those objects and so
   ran hour-old code against freshly elaborated source, reporting a `#guard_msgs` failure on a
   module `lake test` passes -- the olean knew about two programs the shared object did not.
-  The script builds `:shared` first now. The loud direction is the lucky one: a stale object
-  agreeing with a stale expectation reports nothing.
+  The script builds `:shared` first now, and **best effort rather than fatally**: the facet
+  covers every module in the library glob, including ones the umbrella does not import, so a
+  file someone else is midway through editing stopped the script dead until it warned instead.
+  The loud direction is the lucky one: a stale object agreeing with a stale expectation reports
+  nothing.
 - **Deleting an olean does not force elaboration.** Lake replays the artifact and prints "Build
   completed successfully" either way, so checking for that string is still insufficient: require
   lake's own `✔ Built <module> (Ns)` line and reject `⚠ Replayed`. Measured, `Fifo/ShiftNetlist`
@@ -1653,6 +1656,59 @@ under inside a parallel `lake test`, which is the queueing artifact in the other
 
 `CircuitHdlTest/Riscv/Programs.lean` holds the encoders and the programs, shared by both cores
 so the two results are over one instruction stream rather than two that happen to share names.
+
+### What a program costs, without running the core
+
+`CircuitHdl/Examples/Riscv/PipeTiming.lean` predicts the tick every instruction retires on by
+running the five-stage core's *control* with the datapath deleted -- no register file, no
+arithmetic, four slots and the atomic's phase bit. Asking the same question by simulation is
+three settles a tick over a hundred statements, which is the right way to get an answer you can
+trust and the wrong way to get one you want often.
+
+It is driven by the **dynamic** instruction stream, each entry an instruction word and whether
+its branch was taken. Branch outcomes depend on data and a model with no datapath cannot
+compute them, so iterating `RiscvModel` supplies them at no settle cost.
+
+**It is a state machine and not a table of penalties**, and `pCasAlias` is what settles that:
+three atomics cost it **seven** cycles where a per-opcode constant of three predicts nine. The
+comparand interlock waits only while something in flight writes the atomic's `rd`, so
+`amocas x0` never waits and the others wait by distance. A penalty depending on what is in
+flight is not a property of an instruction and no table has anywhere to put it.
+
+**The conformance check compares vectors, not cycle totals**, and that is not fastidiousness.
+Two of the three bugs found while writing the model were invisible in a total:
+
+- **A flush discards wrong-path instructions and the dynamic stream has none.** Killing the two
+  slots behind a taken branch, which is what the hardware does, discarded two *real*
+  instructions -- `jump` predicted three retirements for five. Declining to fetch behind an
+  unresolved taken branch costs the same two cycles and keeps every instruction. A model of a
+  pipeline driven by a dynamic trace has to model the *timing* of speculation, not the
+  speculation.
+- **An instruction in MEM/WB still retires on a cycle the MEM stage is busy**, because the
+  design samples `mw_valid` before the edge and only the edge turns it into a bubble. Returning
+  nothing there lost one retirement per atomic, and a program still finishes when it finishes,
+  so the cycle count was unchanged.
+
+Five controls, each one rule bent with the rest of `PipeTiming` reused, and all five bite:
+`noLoadUse` on `loaduse`; `cheapBranch` on `loop jump branch`, which is what says the two-cycle
+penalty is measured rather than absorbed into the fill constant; `noCasWait` and `fastAtomic` on
+`cas casalias`; and **`dropOnBusy` on `casalias` alone**, because in `cas` the MEM/WB slot
+happens to be empty on the busy cycle.
+
+**This is a theorem-free model of the pipeline, not the pipeline**, in
+`CircuitHdl/SelectChain.lean`'s register: nothing derives it from
+`CircuitHdl/Examples/Riscv/Pipelined.lean`, the two are written to agree, and the conformance
+check is what notices when they stop. The three theorems the model is shaped to carry -- the
+hazard-free baseline of `n + 4`, the lower bound, monotonicity in hazards -- are **not written
+yet**. The model is a fold over a list with a small state, so induction works there where it
+does not on `Sim.stepClock`, which is the whole reason it is the tractable form of the temporal
+reasoning the memory-model section says is missing.
+
+Serially under `taskset -c 12`: **58.7 s** for `CircuitHdlTest/Riscv/PipeTiming.lean` and 9.0 s
+for the model, against the 12.2 s import floor the blur section records. The measured side is
+hoisted out of the per-mutation loop -- nine runs of the design rather than fifty-four -- and
+the figure still rose from 53.8 s when the driver gained its third phase, which is the same tax
+on every module driving the design that the memory-model section records.
 
 ### What the processor owes a memory model
 
