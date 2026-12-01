@@ -428,26 +428,30 @@ settle of the next. Taking the step as `edge` after `settle` is an equality rath
 weakening, and it clears that wall: with the thirty-one `DivOn` fields stubbed out, the
 reduction completes in **32 s with no errors**, so it is both affordable and right.
 
-**The fields are the whole cost, and `State.apply` is not the reason** -- an earlier note here
-said it was and was wrong. Reading the goal rather than theorising about it shows `apply`
-already reduces: the post-tick state is a plain twenty-four deep `set` chain on `σ`, thirteen
-wires from the settle and eleven registers from the edge, and the field goal is exactly
-`(chain).get? x = .ok v`.
+**The fields are the whole cost, and `State.apply` is why.** The post-tick state is
+`(settle chain).apply (pending chain)`: thirteen wire `set`s on `σ`, then `apply` of eleven
+register `set`s rooted at `[]`. `get?` cannot pass the `apply`, so every field stalls there.
 
-Two `apply` lemmas were written and proved before that was checked -- `apply_set`, which turns
-`σ.apply (p.set x v)` into `(σ.apply p).set x v` by `List.foldl_append` since `setCell`
-appends a fresh name, and `apply_nil`. Both hold and neither is needed. They are not committed.
+That diagnosis was made, then retracted on a misreading, then confirmed. The retraction came
+from a goal dump truncated before the `.apply`, which made the term look like a plain `set`
+chain; the text claiming so was committed. **Read the whole goal, or grep it for the
+constructor you believe is absent** -- a `grep -c` for `.apply` would have settled it in
+seconds either time.
 
-**What actually fails is `simp` finishing a twenty-four deep chain.** `get?_set_ne` fires
-perfectly on a two-deep one -- checked three ways, by `simp`, by `simp only` and by explicit
-`rw` with `decide` -- and on the real goal plain `simp` walks part of the chain and stops with
-it half consumed. `simp only [get?_set_ne]` reports no progress at all, which is the tell:
-the discharger is giving up on the side condition somewhere the default set papers over.
+`apply_set` is the right lemma and is proved: `σ.apply (p.set x v) = (σ.apply p).set x v`, by
+`List.foldl_append`, since `setCell` appends a fresh name. **Its side condition is what
+blocks.** It asks `p.any (·.1 == x) = false`, and `p` is a nest of `State.set` on `[]` rather
+than a literal list, so nothing can decide it.
 
-So the next step is a targeted rewrite rather than a search -- `rw [State.get?_set_ne _ _ _ _
-(by decide)]` iterated, or one lemma reading `get?` through a chain of distinct names proved
-once by induction. Each field is then a fixed number of rewrites instead of a simp set left to
-find its own way through a term with sixty-four-bit values in every cell. -/
+Unfolding `State.setCell` to force that list out is the attempt that ground for 3 m 49 s, and
+the reason is worth keeping: unfolding `setCell` also hits the `σ`-rooted chain, where it
+becomes a stuck `if σ.any ..` -- and once unfolded, `lookup_setCell_self` and
+`lookup_setCell_ne` no longer match, so the reads that *were* working stop working too.
+
+Two routes remain, neither tried. An unconditional `apply_setCell`,
+`σ.apply (p.setCell x c) = (σ.apply p).setCell x c`, which holds but wants an induction that
+`setCell`'s non-structural definition makes awkward. Or a `conv` that reduces the pending
+alone, leaving the `σ`-rooted chain to its lemmas. -/
 
 /-- One tick of the design's datapath, on the register pair alone. -/
 def hwStep (dvsrv : BitVec 65) (p : BitVec 64 × BitVec 65) : BitVec 64 × BitVec 65 :=

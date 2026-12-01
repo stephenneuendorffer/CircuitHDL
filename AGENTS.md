@@ -1894,25 +1894,31 @@ the next. Taking the step as `edge` after `settle` is an equality rather than a 
 it clears that wall: with the thirty-one `DivOn` fields stubbed out, the reduction completes in
 **32 s with no errors**.
 
-**So the fields are the entire cost. The first diagnosis of why was wrong and is worth
-recording as such.** It blamed `State.apply` folding over a `set`-chain `setCell` had not
-reduced, and an `apply_set` / `apply_nil` pair was written and proved to fix it -- correctly,
-by `List.foldl_append`, since `setCell` appends a fresh name. Then reading the goal showed
-`apply` already reduces: the post-tick state is a plain **twenty-four deep `set` chain** on
-`σ`, thirteen wires from the settle and eleven registers from the edge, and the field goal is
-exactly `(chain).get? x = .ok v`. The two lemmas are sound and unnecessary, and are not
-committed.
+**So the fields are the entire cost, and `State.apply` is why.** The post-tick state is
+`(settle chain).apply (pending chain)` -- thirteen wire `set`s on `σ`, then `apply` of eleven
+register `set`s rooted at `[]` -- and `get?` cannot pass the `apply`, so every field stalls
+there.
 
-**What fails is `simp` finishing a chain that deep.** `get?_set_ne` fires on a two-deep chain
-three different ways -- `simp`, `simp only`, explicit `rw` with `decide`. On the real goal
-plain `simp` walks part of the chain and stops half way, while `simp only [get?_set_ne]`
-reports *no progress at all*, which says the side-condition discharger gives up somewhere the
-default set papers over.
+**That was diagnosed, then retracted on a misreading, then confirmed, and the retraction was
+committed.** The goal dump was truncated before the `.apply`, which made the term look like a
+plain `set` chain. A `grep -c` for `.apply` over the dump would have settled it in seconds,
+either time. Read the whole goal, or grep it for the constructor you believe is absent.
 
-So the next step is a targeted rewrite rather than a search: `rw [State.get?_set_ne _ _ _ _
-(by decide)]` iterated, or one lemma reading `get?` through a chain of distinct names proved
-once by induction, so a field costs a fixed number of rewrites instead of a simp set finding
-its own way through a term carrying sixty-four-bit values in every cell.
+`apply_set` is the right lemma and is proved -- `σ.apply (p.set x v) = (σ.apply p).set x v`,
+by `List.foldl_append`, since `setCell` appends a fresh name. **Its side condition is what
+blocks**: it asks `p.any (·.1 == x) = false`, and `p` is a nest of `State.set` on `[]` rather
+than a literal list, so nothing decides it.
+
+Unfolding `State.setCell` to force that list out is the attempt that ground for 3 m 49 s, and
+the reason generalises: unfolding `setCell` also hits the `σ`-rooted chain, where it becomes a
+stuck `if σ.any ..`, and once unfolded `lookup_setCell_self` and `lookup_setCell_ne` stop
+matching -- so the reads that were working break too. **Unfolding a definition can disable the
+lemmas that were doing the work.**
+
+Two routes remain, neither tried: an unconditional
+`σ.apply (p.setCell x c) = (σ.apply p).setCell x c`, which holds but wants an induction that
+`setCell`'s non-structural definition makes awkward; or a `conv` reducing the pending alone and
+leaving the `σ`-rooted chain to its lemmas.
 
 **Two process notes, since both cost more than the bug did.** A reduction that has not
 finished in a few minutes where a comparable one took twenty seconds is *stuck*, not slow --
