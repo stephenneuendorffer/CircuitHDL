@@ -35,6 +35,7 @@ import CircuitHdlTest.Blur
 import CircuitHdlTest.Riscv.Alu
 import CircuitHdlTest.Riscv.Model
 import CircuitHdlTest.Riscv.Div
+import CircuitHdlTest.Riscv.DivModel
 import CircuitHdlTest.Riscv.Programs
 import CircuitHdlTest.Riscv.Hazard
 import CircuitHdlTest.Riscv.Pipelined

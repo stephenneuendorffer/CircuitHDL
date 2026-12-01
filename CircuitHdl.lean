@@ -33,6 +33,7 @@ import CircuitHdl.Examples.Blur.AbstractBlurModel
 import CircuitHdl.Examples.Blur
 import CircuitHdl.Examples.Riscv.Alu
 import CircuitHdl.Examples.Riscv.Div
+import CircuitHdl.Examples.Riscv.DivModel
 import CircuitHdl.Examples.Riscv.Hazard
 import CircuitHdl.Examples.Riscv.Issue
 import CircuitHdl.Examples.Riscv.Pipelined

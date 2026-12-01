@@ -1781,6 +1781,46 @@ make the latency depend on the operand *values* --
 with the datapath deleted, so a data-dependent latency is precisely what it cannot see. The
 fixed sixty-six is what keeps the model and the design able to agree at all.
 
+#### What the divider's loop computes, proved
+
+`CircuitHdl/Examples/Riscv/DivModel.lean` proves the restoring recurrence computes `a / d` and
+`a % d` **at every width and every non-zero divisor**, by induction, kernel-only -- `propext`,
+`Classical.choice`, `Quot.sound`, with `Classical.choice` arriving through `by_cases` on the
+restoring comparison. It is the first result here about a *sequential* design that is not
+bounded by a schedule.
+
+**SAT was tried first and measured out of reach.** `bv_decide` will prove an unrolled restoring
+divider equal to `BitVec.udiv`, and the cost is exponential:
+
+| width | 10 | 12 | 14 | 16 |
+|---|---|---|---|---|
+| wall | 16 s | 30 s | 64 s | 110 s |
+
+About 1.9x per two bits, so 64 bits extrapolates to decades. Two traps on the way, both of
+which read as a failed proof rather than as a slow one: `bv_decide`'s solver budget defaults to
+**ten seconds**, so the first sweep reported an error at 12 bits on a theorem that is fine; and
+a step function returning a **pair** produced a *spurious counterexample*, because a projection
+cannot be pushed through an `ite` on a product. That is the `Value` trap this file already
+records, reached from another direction, and the fix is to branch at the scalars.
+
+**The invariant is the design's own trick written down.** After `k` of `w` steps,
+`num = (a % 2^(w-k)) * 2^k + (a / 2^(w-k)) / d` and `rem = (a / 2^(w-k)) % d` -- the dividend's
+remaining bits stacked above the quotient bits produced so far, which is exactly the claim that
+one register serves as both.
+
+**It is a theorem about a model, not about the design**, in `CircuitHdl/SelectChain.lean`'s
+register, and `CircuitHdlTest/Riscv/DivModel.lean` is the conformance check with a bent model
+as its control. What would close the gap is one step of the design equal to one
+`DivModel.step`, which is the ALU's existing machinery -- reduce `Stmt.execBlockingList` over
+the statements, pin `settleOrder.steps` with a `#guard`. **The divider is the one design here
+where that is affordable**: this file calls an induction over `Sim.stepClock` implausible at 92
+statements plus two flattened ALUs, and `riscvDiv` is **13 combinational statements and eleven
+registers**. Note that `Module.regs` is the whole declaration table and counts the wires too --
+22 here -- so the register count to quote is the `VeirBridge` pin.
+
+The sign fixup, the zero-divisor answers and the sequencer that runs the loop sixty-four times
+are each a wrapper around the recurrence and none of them is proved.
+
 #### Zicond, which shares the opcode and could not share the ALU
 
 `czero.eqz` writes zero when its second operand is zero and copies its first otherwise;
