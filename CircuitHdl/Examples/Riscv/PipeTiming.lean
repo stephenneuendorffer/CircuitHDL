@@ -73,6 +73,10 @@ structure TimedInstr where
   `CircuitHdl/Examples/Riscv/SuperscalarTiming.lean`. The five-stage control path has one MEM
   stage and reads this field nowhere. -/
   isMem : Bool
+  /-- A division, which occupies EX for sixty-six cycles where every other instruction spends
+  one. The M extension's multiply half shares the `funct7` and is unimplemented, so `funct3`'s
+  top bit is what separates the four division instructions from it. -/
+  isDiv : Bool
   /-- Anything redirecting the front end, jumps included. Read by the wide model alone, for the
   rule putting a control transfer last in its group. -/
   isCtrl : Bool
@@ -89,6 +93,7 @@ def of (w : BitVec 32) (taken : Bool) : TimedInstr :=
   let isLoad := opcode == 0x03
   let isCas := opcode == 0x2F && f3 == 3 && funct5 == 5
   let isStore := opcode == 0x23
+  let funct7 := (w.extractLsb 31 25).toNat
   { rd := (w.extractLsb 11 7).toNat
     rs1 := (w.extractLsb 19 15).toNat
     rs2 := (w.extractLsb 24 20).toNat
@@ -98,6 +103,7 @@ def of (w : BitVec 32) (taken : Bool) : TimedInstr :=
     isCas := isCas
     taken := taken
     isMem := isLoad || isStore || isCas
+    isDiv := opcode == 0x33 && funct7 == 1 && f3 >= 4
     isCtrl := opcode == 0x63 || opcode == 0x6F || opcode == 0x67 }
 
 /-- Whether this stage can be the thing an interlock waits for: a live instruction writing a
@@ -123,6 +129,10 @@ structure PipeTiming where
   em : Option (Nat × TimedInstr) := none
   mw : Option (Nat × TimedInstr) := none
   casPhase : Bool := false
+  /-- Cycles of EX still owed by a division occupying it, counting down from 65. A division
+  spends sixty-six cycles in EX against every other instruction's one, so a counter is the
+  only field here that is not a slot or a phase bit. -/
+  divLeft : Nat := 0
   deriving Repr, DecidableEq
 
 namespace PipeTiming
@@ -152,29 +162,44 @@ def memBusy (st : PipeTiming) : Bool :=
   | some e => e.isCas && !st.casPhase
   | none => false
 
+/-- A division still iterating in EX. The design calls it `exBusy` and owns it in the datapath
+rather than in `riscvHazard`, since it is a structural busy rather than a policy. -/
+def exBusy (st : PipeTiming) : Bool := st.divLeft > 0
+
 /-- A branch or jump resolving in EX, which kills the two instructions behind it. -/
 def taken (st : PipeTiming) : Bool := (instr st.de).elim false (·.taken)
 
 /-- One cycle. Returns the instruction retiring on this cycle, the next state, and whether the
 front end consumed an instruction from the stream.
 
-The three cases are the design's three, and they differ in which stages move:
+The four cases are the design's four, and they differ in which stages move:
 
 - **`memBusy`** -- the atomic's first MEM cycle. Nothing advances and MEM/WB takes a bubble, so
   nothing retires.
+- **`exBusy`** -- a division iterating. One stage shallower: EX holds, EX/MEM takes a bubble
+  because a busy EX has produced nothing for it, and MEM/WB advances.
 - **`stall`** -- load-use or a waiting comparand. The front end holds, ID/EX takes a bubble, and
   EX/MEM and MEM/WB advance normally. This is a *different shape* from the one above and the
   two are deliberately not merged.
-- otherwise everything advances, with `taken` emptying the two slots behind the branch. -/
+- otherwise everything advances, with `taken` emptying the two slots behind the branch.
+
+**The divider counts down on every cycle, including a `memBusy` one.** Its `req` is
+`de_valid & de_isDiv` and a busy MEM holds ID/EX, so the request stays raised and the unit
+keeps iterating while the atomic occupies MEM. One tick is then paid by both at once, which is
+why `pDivCas` retires its division sixty-five cycles after its atomic rather than sixty-six. -/
 def step (st : PipeTiming) (next : Option (Nat × TimedInstr)) :
     Option (Nat × TimedInstr) × PipeTiming × Bool :=
   let retiring := st.mw
+  -- The divider iterates whatever is stalling the stages around it; see the header.
+  let divLeft := st.divLeft - 1
   if st.memBusy then
     -- The instruction already in MEM/WB still retires on this tick: the design samples
     -- `mw_valid` *before* the edge, and only the edge turns it into a bubble. Returning `none`
     -- here instead loses one retirement per atomic, which shows up as a short trace rather
     -- than a wrong tick and so is invisible to a comparison of cycle totals.
-    (retiring, { st with mw := none, casPhase := true }, false)
+    (retiring, { st with mw := none, casPhase := true, divLeft := divLeft }, false)
+  else if st.exBusy then
+    (retiring, { st with em := none, mw := st.em, casPhase := false, divLeft := divLeft }, false)
   else if st.loadUse || st.casWait then
     (retiring, { st with de := none, em := st.de, mw := st.em, casPhase := false }, false)
   else
@@ -191,7 +216,9 @@ def step (st : PipeTiming) (next : Option (Nat × TimedInstr)) :
        de := st.fd
        em := st.de
        mw := st.em
-       casPhase := false },
+       casPhase := false
+       -- A division entering EX owes sixty-five cycles beyond this one.
+       divLeft := if ((st.fd.map Prod.snd).elim false (·.isDiv)) then 65 else 0 },
      fetched.isSome)
 
 /-- Run the stream to completion and return the cycle each instruction retired on, indexed by

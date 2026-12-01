@@ -1928,11 +1928,47 @@ Two of the three bugs found while writing the model were invisible in a total:
   nothing there lost one retirement per atomic, and a program still finishes when it finishes,
   so the cycle count was unchanged.
 
-Five controls, each one rule bent with the rest of `PipeTiming` reused, and all five bite:
+Six controls, each one rule bent with the rest of `PipeTiming` reused, and all six bite:
 `noLoadUse` on `loaduse`; `cheapBranch` on `loop jump branch`, which is what says the two-cycle
-penalty is measured rather than absorbed into the fill constant; `noCasWait` and `fastAtomic` on
-`cas casalias`; and **`dropOnBusy` on `casalias` alone**, because in `cas` the MEM/WB slot
-happens to be empty on the busy cycle.
+penalty is measured rather than absorbed into the fill constant; `noCasWait` on
+`cas casalias divcas`; `fastAtomic` on those and `casslot`; `dropOnBusy` on `casalias casslot`,
+since in `cas` the MEM/WB slot happens to be empty on the busy cycle; and `fastDivide` on
+`div divcas`.
+
+#### The model was checked against a stale subset of its own core, and two things hid it
+
+The program list here was **hand-written**, and fell six programs behind: `pMemPair` and
+`pCasSlot` joined the shared list without reaching it, and the four the five-stage core alone
+runs -- `div`, `divcas`, `czero`, `unimpl` -- were never in it. So the model went on conforming
+over nine programs while its core ran fifteen, and the six it omitted include the only
+instruction whose cost it could get wrong by sixty-five cycles. The list is derived now, with
+the `#guard`s `CircuitHdlTest/Riscv/Pipelined.lean` already uses.
+
+Driving the missing six turned up two failures, and the shape of each is worth more than the
+fix:
+
+- **A constant fuel per instruction is wrong once an instruction class changes order of
+  cost.** `instrs * 8 + 40` is 88 ticks for `pDiv`, which takes 139, so the model ran out and
+  the comparison reported **four** retirements predicted against six measured. That reads as a
+  model losing instructions and was a model never run to the end. `fuelFor` counts divisions.
+- **`bentStep` is a transcription of `step` and kept four cases where `step` had five.** Every
+  mutation then falsified `div` and `divcas` -- `cheapBranch` included, on programs holding no
+  branch -- which looks like a set of unusually effective controls rather than a broken copy.
+  `bentOk` is the one-line guard requiring `.ok` to reproduce the model it was copied from, and
+  it would have said so immediately. `CircuitHdlTest/Riscv/SuperscalarTiming.lean` had one from
+  the start; this file did not.
+
+**Three of the four programs the derived list picked up strengthened a control that already
+existed**, and none was written for this model: `casslot` joined `dropOnBusy` and `fastAtomic`,
+`divcas` joined those and `noCasWait`. `pCasSlot` exists to put an atomic in a non-zero issue
+slot of the *three-issue* core. That is the argument for deriving a program list rather than
+choosing one -- a program written for one question covers another nobody was asking.
+
+A division is modelled as sixty-six cycles of EX occupancy, counted down by a `divLeft` field,
+and **the counter runs on a `memBusy` cycle too**: the divider's `req` is `de_valid & de_isDiv`
+and a busy MEM holds ID/EX, so the unit keeps iterating while the atomic occupies MEM. That is
+what makes `divcas` retire its division at 77 rather than 78, and the model reproduces the
+figure the design measures.
 
 **This is a theorem-free model of the pipeline, not the pipeline**, in
 `CircuitHdl/SelectChain.lean`'s register: nothing derives it from
@@ -1943,11 +1979,12 @@ yet**. The model is a fold over a list with a small state, so induction works th
 does not on `Sim.stepClock`, which is the whole reason it is the tractable form of the temporal
 reasoning the memory-model section says is missing.
 
-Serially under `taskset -c 12`: **58.7 s** for `CircuitHdlTest/Riscv/PipeTiming.lean` and 9.0 s
-for the model, against the 12.2 s import floor the blur section records. The measured side is
-hoisted out of the per-mutation loop -- nine runs of the design rather than fifty-four -- and
-the figure still rose from 53.8 s when the driver gained its third phase, which is the same tax
-on every module driving the design that the memory-model section records.
+Serially on an idle core, two clean readings agreeing to 2%: **89.1 s** and **90.6 s** for
+`CircuitHdlTest/Riscv/PipeTiming.lean`, and 9.0 s for the model, against the 12.2 s import
+floor the blur section records. It read 58.7 s over nine programs and 53.8 s before the driver
+gained its third phase; the six added programs are the rest, two of them division runs of 139
+and 85 ticks on the design side. The measured side is hoisted out of the per-mutation loop --
+fifteen runs of the design rather than ninety.
 
 ### What the processor owes a memory model
 
