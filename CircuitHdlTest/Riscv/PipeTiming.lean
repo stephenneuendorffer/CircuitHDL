@@ -141,6 +141,81 @@ unimpl: ok (6 instrs, last retires at 9)
 #guard_msgs in
 #eval IO.println conformance
 
+/-! ### What the hazard-free baseline reaches
+
+`PipeTiming.run_tame` is a theorem rather than a check, and a theorem is worth what its
+hypotheses admit. Both of them are decidable on a stream, so what they admit is a measurement
+and is taken here rather than argued.
+
+The two are of different kinds and the report is what shows each doing work. `tame` is a
+property of one instruction -- excluding a redirect, an atomic and a division -- while
+`noUseAfterLoad` is a condition on *adjacent* pairs, since the interlock compares EX against
+ID and is therefore inexpressible by any predicate over single entries. `loaduse` is the
+program separating the two: every instruction of that program is tame, the pair condition
+fails, and the baseline fails with the condition.
+
+**Six of the fifteen programs satisfy both, and the baseline holds for exactly those six.** The
+converse is not a theorem -- `run_tame` says the hypotheses are sufficient and claims nothing
+about their necessity -- so the agreement of the three columns on every row is a measurement
+about this program set, and the last line is where it would stop agreeing.
+
+`mem` and `mempair` are the two rows the pairwise form gained. Both carry loads, and a `tame`
+excluding loads outright -- the predicate before this split -- admitted four programs rather
+than six. Admitting a load while still excluding `loaduse` is the whole of what the second
+predicate does.
+
+**Two controls, and they fail in different places.** Restoring `!i.isLoad` to `tame` leaves
+the theorem true and reddens three of these rows, with the summary line going false: the
+report is what notices a hypothesis that is merely too *strong*. Making `pairOk` vacuous makes
+the theorem **false**, and `CircuitHdl/Examples/Riscv/PipeTiming.lean` fails to build at
+`loadUse_of_pairs` -- a hypothesis that is too weak is caught by the proof and never reaches
+this report at all. Both were run. -/
+
+/-- One program's row: what the two hypotheses say, what the conclusion does, and whether the
+two agree. `decided` is the measurement the theorem does not make. -/
+private structure BaselineRow where
+  line : String
+  decided : Bool
+  hit : Bool
+
+private def baselineRow (name : String) (prog : List (BitVec 32)) (instrs : Nat) : BaselineRow :=
+  let strm := stream prog instrs
+  let t := strm.all PipeTiming.tame
+  let u := PipeTiming.noUseAfterLoad (strm.map some)
+  let hit := PipeTiming.run strm (fuelFor strm)
+               == PipeTiming.ticksOf (PipeTiming.drainOrder {} strm.zipIdx) 0
+  { line := s!"{name}: tame={t} noUseAfterLoad={u} baseline={hit}"
+    decided := (t && u) == hit
+    hit := hit }
+
+private def baselineReach : String :=
+  let rows := runs.map fun (n, p, i, _) => baselineRow n p i
+  String.intercalate "\n" (rows.map (·.line)) ++
+    s!"\nhypotheses decide the baseline on every row: {rows.all (·.decided)}" ++
+    s!"\nprograms reaching it: {rows.countP (·.hit)}"
+
+/--
+info: arith: tame=true noUseAfterLoad=true baseline=true
+loop: tame=false noUseAfterLoad=true baseline=false
+jump: tame=false noUseAfterLoad=true baseline=false
+mem: tame=true noUseAfterLoad=true baseline=true
+branch: tame=false noUseAfterLoad=true baseline=false
+loaduse: tame=true noUseAfterLoad=false baseline=false
+fwdpri: tame=true noUseAfterLoad=true baseline=true
+cas: tame=false noUseAfterLoad=true baseline=false
+casalias: tame=false noUseAfterLoad=true baseline=false
+mempair: tame=true noUseAfterLoad=true baseline=true
+casslot: tame=false noUseAfterLoad=true baseline=false
+div: tame=false noUseAfterLoad=true baseline=false
+divcas: tame=false noUseAfterLoad=true baseline=false
+czero: tame=true noUseAfterLoad=true baseline=true
+unimpl: tame=true noUseAfterLoad=true baseline=true
+hypotheses decide the baseline on every row: true
+programs reaching it: 6
+-/
+#guard_msgs in
+#eval IO.println baselineReach
+
 /-! ### Controls
 
 A timing model wrong in the same direction as the design is indistinguishable from a correct

@@ -139,10 +139,18 @@ namespace PipeTiming
 
 private def instr (s : Option (Nat × TimedInstr)) : Option TimedInstr := s.map Prod.snd
 
+/-- `b` reads a register `a` loads into: the pair the interlock waits on.
+
+The interlock is a relation between two instructions rather than a property of one, which is
+the whole reason the hazard-free baseline below takes a condition on *adjacent* entries of the
+stream alongside one on single entries. -/
+def useAfterLoad (a b : TimedInstr) : Bool :=
+  a.isLoad && a.rd != 0 && (a.rd == b.rs1 || a.rd == b.rs2)
+
 /-- A load in EX whose destination a source of the instruction in ID reads. -/
 def loadUse (st : PipeTiming) : Bool :=
   match instr st.de, instr st.fd with
-  | some d, some f => d.isLoad && d.rd != 0 && (d.rd == f.rs1 || d.rd == f.rs2)
+  | some d, some f => useAfterLoad d f
   | _, _ => false
 
 /-- An atomic in ID waiting for anything in flight to stop writing its `rd`. MEM/WB counts,
@@ -380,33 +388,103 @@ state, and `run_tame` is the corollary at the power-up one.
 `j + 4`, which is strictly stronger and from which the total is arithmetic. A theorem about
 `cycles` would have to reason about `getLast?` of the result for no extra content.
 
-Two limits are worth naming at the point they are taken. `tame` forbids **loads** rather than
-load-*use* pairs, so the predicate is coarser than the interlock it stands in for; weakening it
-means a condition on adjacent entries rather than on single ones, and `loadUse` compares EX
-against ID while `casWait` reaches three stages back, so that version wants a window over the
-list. And the fuel hypothesis is `rest.length + 4 ≤ f`, which `run_stable` above turns into a
-statement about any adequate budget. -/
+**A load is admitted; a load-*use* pair is not.** `tame` is a property of one instruction and
+`loadUse` is a relation between two, so the interlock is inexpressible by any predicate over
+stream entries. `noUseAfterLoad` is the condition on *adjacent* entries, and `pairs` is the
+sequence `noUseAfterLoad` ranges over. Two details of that sequence are forced rather than
+chosen. The sequence starts inside the machine rather than at the stream, since the pair
+compared on the first cycle is EX against ID, and carries `Option` rather than `TimedInstr`,
+since a bubble between two instructions breaks the chain exactly as a bubble does in hardware.
 
-/-- An instruction that stalls nothing: no redirect, no atomic, no division, no load. -/
-def tame (i : TimedInstr) : Bool := !i.taken && !i.isCas && !i.isDiv && !i.isLoad
+The remaining three clauses of `tame` are genuinely per-instruction: `casWait` reaches three
+stages back but is raised by the atomic in ID alone, and a division or a taken branch stalls
+whatever surrounds it.
+
+The fuel hypothesis is `rest.length + 4 ≤ f`, which `run_stable` above turns into a statement
+about any adequate budget. -/
+
+/-- An instruction that stalls nothing on its own account: no redirect, no atomic, no division.
+A **load** is tame: a load stalls nothing unless the instruction behind it reads what the
+load fetched, which `noUseAfterLoad` decides and this predicate cannot. -/
+def tame (i : TimedInstr) : Bool := !i.taken && !i.isCas && !i.isDiv
 
 /-- A slot that stalls nothing, an empty one included. -/
 def optTame (s : Option (Nat × TimedInstr)) : Bool := s.elim true (fun x => tame x.2)
 
+-- Each of the three projects one conjunct out of `tame`. They refute the negation rather than
+-- indexing into the conjunction, so adding a clause to `tame` leaves them proving what they say
+-- rather than failing to elaborate -- which is what lets a stricter `tame` be *measured* in
+-- `CircuitHdlTest/Riscv/PipeTiming.lean` instead of merely failing to build.
 theorem tame_taken {i : TimedInstr} (h : tame i = true) : i.taken = false := by
-  simp [tame] at h; exact h.1.1.1
+  cases hx : i.taken with
+  | false => rfl
+  | true => simp [tame, hx] at h
 theorem tame_isCas {i : TimedInstr} (h : tame i = true) : i.isCas = false := by
-  simp [tame] at h; exact h.1.1.2
+  cases hx : i.isCas with
+  | false => rfl
+  | true => simp [tame, hx] at h
 theorem tame_isDiv {i : TimedInstr} (h : tame i = true) : i.isDiv = false := by
-  simp [tame] at h; exact h.1.2
-theorem tame_isLoad {i : TimedInstr} (h : tame i = true) : i.isLoad = false := by
-  simp [tame] at h; exact h.2
+  cases hx : i.isDiv with
+  | false => rfl
+  | true => simp [tame, hx] at h
+
+/-- A pair of neighbours in the drain order the interlock lets through. A bubble on either
+side is admitted, since an empty stage between a load and its consumer is the cycle the
+interlock would otherwise insert. -/
+def pairOk : Option TimedInstr → Option TimedInstr → Bool
+  | some a, some b => !useAfterLoad a b
+  | _, _ => true
+
+/-- Every adjacent pair of the order is free of a load followed by a reader of its
+destination. -/
+def noUseAfterLoad : List (Option TimedInstr) → Bool
+  | a :: b :: l => pairOk a b && noUseAfterLoad (b :: l)
+  | _ => true
+
+/-- The instructions whose neighbouring pairs the interlock will compare, in order: the one in
+EX, the one in ID, and then the stream. `em` and `mw` are absent because a load that far along
+is forwarded rather than waited for. -/
+def pairs (st : PipeTiming) (rest : List (TimedInstr × Nat)) : List (Option TimedInstr) :=
+  instr st.de :: instr st.fd :: rest.map (fun x => some x.1)
+
+/-- A leading bubble leaves the condition unchanged. -/
+theorem noUseAfterLoad_none_cons (l : List (Option TimedInstr)) :
+    noUseAfterLoad (none :: l) = noUseAfterLoad l := by
+  cases l <;> simp [noUseAfterLoad, pairOk]
+
+/-- The head of `pairs` is the pair the interlock tests this cycle. -/
+theorem loadUse_of_pairs {st : PipeTiming} {rest : List (TimedInstr × Nat)}
+    (h : noUseAfterLoad (pairs st rest)) : st.loadUse = false := by
+  unfold pairs at h
+  rw [noUseAfterLoad] at h
+  cases hd : instr st.de with
+  | none => simp [loadUse, instr] at hd ⊢; simp [hd]
+  | some d =>
+    cases hf : instr st.fd with
+    | none => simp [loadUse, instr] at hf ⊢; simp [hf]
+    | some f =>
+      simp only [hd, hf, Bool.and_eq_true] at h
+      simpa [loadUse, hd, hf, pairOk] using h.1
+
+/-- An empty ID stage leaves the interlock with nothing to compare. -/
+theorem loadUse_of_fd_none {st : PipeTiming} (h : st.fd = none) : st.loadUse = false := by
+  simp [loadUse, instr, h]
+
+/-- A shift drops the head of the order and retains the rest, so the condition survives the
+shift. `pairs st (x :: xs)` *is* `instr st.de` followed by `pairs` of the shifted machine,
+which is what makes the induction go through. -/
+theorem noUseAfterLoad_pairs_cons {st : PipeTiming} {x : TimedInstr × Nat}
+    {xs : List (TimedInstr × Nat)} (h : noUseAfterLoad (pairs st (x :: xs))) :
+    noUseAfterLoad (pairs { fd := some (x.2, x.1), de := st.fd, em := st.de, mw := st.em } xs) := by
+  simp only [pairs, List.map_cons, instr, Option.map_some] at h ⊢
+  rw [noUseAfterLoad, Bool.and_eq_true] at h
+  exact h.2
 
 /-- With nothing able to stall it, a cycle is a shift: the window moves one place, the oldest
 slot retires, and the fetched word enters. -/
 theorem step_tame (st : PipeTiming) (next : Option (Nat × TimedInstr))
     (hdiv : st.divLeft = 0) (hfd : optTame st.fd) (hde : optTame st.de) (hem : optTame st.em)
-    (hnext : optTame next) :
+    (hl : st.loadUse = false) :
     st.step next =
       (st.mw,
        { fd := next, de := st.fd, em := st.de, mw := st.em, casPhase := false, divLeft := 0 },
@@ -418,13 +496,6 @@ theorem step_tame (st : PipeTiming) (next : Option (Nat × TimedInstr))
       rw [hx] at hem
       simp [memBusy, instr, hx, tame_isCas (by simpa [optTame] using hem)]
   have he : st.exBusy = false := by simp [exBusy, hdiv]
-  have hl : st.loadUse = false := by
-    cases hx : st.de with
-    | none => simp [loadUse, instr, hx]
-    | some x =>
-      rw [hx] at hde
-      cases hy : st.fd <;>
-        simp [loadUse, instr, hx, hy, tame_isLoad (by simpa [optTame] using hde)]
   have hc : st.casWait = false := by
     cases hx : st.fd with
     | none => simp [casWait, instr, hx]
@@ -471,12 +542,12 @@ theorem ticksOf_append_none (l : List (Option Nat)) (t : Nat) :
 /-- One cycle of the drain, with the stream already exhausted. -/
 theorem go_nil_succ (st : PipeTiming) (tick f : Nat)
     (hdiv : st.divLeft = 0)
-    (hfd : optTame st.fd) (hde : optTame st.de) (hem : optTame st.em) :
+    (hfd : optTame st.fd) (hde : optTame st.de) (hem : optTame st.em) (hl : st.loadUse = false) :
     run.go st [] tick (f + 1) =
       ticksOf [st.mw.map Prod.fst] tick ++
         (if st.fd = none ∧ st.de = none ∧ st.em = none then []
          else run.go { fd := none, de := st.fd, em := st.de, mw := st.em } [] (tick + 1) f) := by
-  have hs := step_tame st none hdiv hfd hde hem (by simp [optTame])
+  have hs := step_tame st none hdiv hfd hde hem hl
   simp only [run.go, List.head?_nil, Option.map_none, hs]
   cases hm : st.mw <;> cases hf : st.fd <;> cases hd : st.de <;> cases he : st.em <;>
     simp_all [ticksOf]
@@ -485,29 +556,34 @@ theorem go_nil_succ (st : PipeTiming) (tick f : Nat)
 where the `+ 4` of the hazard-free baseline comes from. -/
 theorem go_drain (st : PipeTiming) (tick g : Nat)
     (hdiv : st.divLeft = 0)
-    (hfd : optTame st.fd) (hde : optTame st.de) (hem : optTame st.em) :
+    (hfd : optTame st.fd) (hde : optTame st.de) (hem : optTame st.em) (hl : st.loadUse = false) :
     run.go st [] tick (g + 4) = ticksOf (drainOrder st []) tick := by
   have hn : optTame (none : Option (Nat × TimedInstr)) := by simp [optTame]
+  -- After the first cycle nothing is in ID, so the interlock has nothing to compare and the
+  -- remaining three cycles need no hypothesis about loads at all.
+  have hz : ∀ st' : PipeTiming, st'.fd = none → st'.loadUse = false := fun _ h =>
+    loadUse_of_fd_none h
   show run.go st [] tick (g + 3 + 1) = _
-  rw [go_nil_succ st tick (g + 3) hdiv hfd hde hem]
+  rw [go_nil_succ st tick (g + 3) hdiv hfd hde hem hl]
   show _ ++ (if _ then _ else run.go _ [] (tick + 1) (g + 2 + 1)) = _
-  rw [go_nil_succ _ (tick + 1) (g + 2) rfl hn hfd hde]
+  rw [go_nil_succ _ (tick + 1) (g + 2) rfl hn hfd hde (hz _ rfl)]
   show _ ++ (if _ then _ else _ ++ (if _ then _ else run.go _ [] (tick + 2) (g + 1 + 1))) = _
-  rw [go_nil_succ _ (tick + 2) (g + 1) rfl hn hn hfd,
-      go_nil_succ _ (tick + 3) g rfl hn hn hn]
+  rw [go_nil_succ _ (tick + 2) (g + 1) rfl hn hn hfd (hz _ rfl),
+      go_nil_succ _ (tick + 3) g rfl hn hn hn (hz _ rfl)]
   cases hf : st.fd <;> cases hd : st.de <;> cases he : st.em <;> cases hm : st.mw <;>
-    simp_all [ticksOf, drainOrder, run.go, step_tame, optTame]
+    simp_all [ticksOf, drainOrder, optTame]
 
 /-- One cycle with the stream still supplying: the window shifts, the fetched word enters, and
 the test for the end cannot fire because the stream is not empty. -/
 theorem go_cons_succ (st : PipeTiming) (x : TimedInstr × Nat)
     (xs : List (TimedInstr × Nat)) (tick f : Nat)
     (hdiv : st.divLeft = 0)
-    (hfd : optTame st.fd) (hde : optTame st.de) (hem : optTame st.em) (hx : tame x.1) :
+    (hfd : optTame st.fd) (hde : optTame st.de) (hem : optTame st.em)
+    (hl : st.loadUse = false) :
     run.go st (x :: xs) tick (f + 1) =
       ticksOf [st.mw.map Prod.fst] tick ++
         run.go { fd := some (x.2, x.1), de := st.fd, em := st.de, mw := st.em } xs (tick + 1) f := by
-  have hs := step_tame st (some (x.2, x.1)) hdiv hfd hde hem (by simpa [optTame] using hx)
+  have hs := step_tame st (some (x.2, x.1)) hdiv hfd hde hem hl
   simp only [run.go, List.head?_cons, Option.map_some, hs]
   cases hm : st.mw <;> simp_all [ticksOf]
 
@@ -517,18 +593,20 @@ theorem go_tame (rest : List (TimedInstr × Nat)) (st : PipeTiming) (tick f : Na
     (hdiv : st.divLeft = 0)
     (hfd : optTame st.fd) (hde : optTame st.de) (hem : optTame st.em)
     (hrest : ∀ x ∈ rest, tame x.1)
+    (hpairs : noUseAfterLoad (pairs st rest))
     (hf : rest.length + 4 ≤ f) :
     run.go st rest tick f = ticksOf (drainOrder st rest) tick := by
   induction rest generalizing st tick f with
   | nil =>
     obtain ⟨g, rfl⟩ : ∃ g, f = g + 4 := ⟨f - 4, by simp at hf; omega⟩
-    exact go_drain st tick g hdiv hfd hde hem
+    exact go_drain st tick g hdiv hfd hde hem (loadUse_of_pairs hpairs)
   | cons x xs ih =>
     obtain ⟨g, rfl⟩ : ∃ g, f = g + 1 := ⟨f - 1, by simp at hf; omega⟩
     have hx : tame x.1 := hrest x (List.mem_cons_self ..)
-    rw [go_cons_succ st x xs tick g hdiv hfd hde hem hx,
+    rw [go_cons_succ st x xs tick g hdiv hfd hde hem (loadUse_of_pairs hpairs),
         ih _ (tick + 1) g rfl (by simpa [optTame] using hx) hfd hde
-          (fun y hy => hrest y (List.mem_cons_of_mem _ hy)) (by simp at hf ⊢; omega)]
+          (fun y hy => hrest y (List.mem_cons_of_mem _ hy)) (noUseAfterLoad_pairs_cons hpairs)
+          (by simp at hf ⊢; omega)]
     rw [drainOrder_cons]
     cases hm : st.mw <;> simp [ticksOf]
 
@@ -536,14 +614,29 @@ theorem go_tame (rest : List (TimedInstr × Nat)) (st : PipeTiming) (tick f : Na
 instruction `j` at tick `j + 4` -- which is the `n + 4` of the informal statement, in the
 stronger per-instruction form rather than as a total.
 
-The four bubbles at the head of the drain order are the fill, one per stage. -/
+The four bubbles at the head of the drain order are the fill, one per stage.
+
+The two hypotheses are of different kinds and that is the content of the result. `tame` is
+per-instruction and rules out the three stalls an instruction raises by itself; `noUseAfterLoad` is
+over adjacent pairs and rules out the one it raises against its neighbour. A load is admitted,
+and so is a use of a load with anything at all between them. -/
 theorem run_tame (strm : List TimedInstr) (f : Nat)
-    (h : ∀ i ∈ strm, tame i) (hf : strm.length + 4 ≤ f) :
+    (h : ∀ i ∈ strm, tame i) (hlu : noUseAfterLoad (strm.map some))
+    (hf : strm.length + 4 ≤ f) :
     run strm f = ticksOf (drainOrder {} strm.zipIdx) 0 := by
   refine go_tame strm.zipIdx {} 0 f rfl (by simp [optTame]) (by simp [optTame])
-    (by simp [optTame]) ?_ (by simpa using hf)
-  intro x hx
-  exact h x.1 (List.fst_mem_of_mem_zipIdx hx)
+    (by simp [optTame]) ?_ ?_ (by simpa using hf)
+  · intro x hx
+    exact h x.1 (List.fst_mem_of_mem_zipIdx hx)
+  · have hmap : strm.zipIdx.map (fun x => some x.1) = strm.map some := by
+      rw [show (fun x : TimedInstr × Nat => some x.1)
+            = (fun y : TimedInstr => some y) ∘ Prod.fst from rfl,
+          ← List.map_map, List.zipIdx_map_fst]
+    show noUseAfterLoad (pairs {} strm.zipIdx)
+    rw [pairs, hmap]
+    show noUseAfterLoad (none :: none :: strm.map some) = true
+    rw [noUseAfterLoad_none_cons, noUseAfterLoad_none_cons]
+    exact hlu
 
 end PipeTiming
 

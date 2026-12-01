@@ -2057,11 +2057,12 @@ with a small state, so induction works there where it does not on `Sim.stepClock
 
 #### The baseline is proved, and the induction needed the pipeline in the hypothesis
 
-`run_tame` says a stream that stalls nothing retires instruction `j` at tick `j + 4`. Five
+`run_tame` says a stream that stalls nothing retires instruction `j` at tick `j + 4`. Seven
 supporting results get there, all kernel-only (`propext`, `Quot.sound`):
 
 | | |
 |---|---|
+| `loadUse_of_pairs`, `noUseAfterLoad_pairs_cons` | the interlock is quiet this cycle, and the condition survives the shift |
 | `step_tame` | with nothing able to stall it, a cycle is a shift |
 | `go_nil_succ`, `go_drain` | the stream exhausted, the machine drains in four cycles -- one a stage, which is where the `+ 4` is |
 | `go_cons_succ`, `go_tame` | from **any** state: the uncommitted instructions are a four-place window followed by the stream, and entry `j` of that order retires at `tick + j` |
@@ -2090,19 +2091,63 @@ Three things cost time and will again:
   the step equation as a hypothesis does it; `cases hs : st.step …` with the lambda spelled as
   the goal spells it is the other way in.
 
-**Two of the three theorems remain.** `tame` forbids *loads* rather than load-use pairs, so
-the baseline is coarser than the interlock it stands for; weakening it wants a window over the
-list, since `loadUse` compares EX against ID and `casWait` reaches three stages back. The
-lower bound is false without a fuel hypothesis and with one needs the four-cycle drain to hold
-through stalls. Monotonicity in hazards is not yet *statable* here -- it needs an ordering on
-streams the model respects, and there is no candidate.
+**The baseline admits loads, and that took two predicates rather than one.** `tame` is a
+property of one instruction and the load-use interlock is a relation between two, so no
+predicate over stream entries is unable to exclude the interlock whatever its form:
+`noUseAfterLoad` is the condition on *adjacent* entries and `pairs` is the sequence
+`noUseAfterLoad` ranges over. That sequence starts inside the machine -- the first cycle
+compares EX against ID, not two stream entries -- and carries `Option`, since a bubble between
+a load and its consumer breaks the chain exactly as a bubble does in hardware. The other three
+clauses of `tame` stay per-instruction: `casWait` reaches three stages back but is raised by
+the atomic in ID alone.
 
-Serially on an idle core, two clean readings agreeing to 2%: **89.1 s** and **90.6 s** for
-`CircuitHdlTest/Riscv/PipeTiming.lean`, and 9.0 s for the model, against the 12.2 s import
-floor the blur section records. It read 58.7 s over nine programs and 53.8 s before the driver
-gained its third phase; the six added programs are the rest, two of them division runs of 139
-and 85 ticks on the design side. The measured side is hoisted out of the per-mutation loop --
-fifteen runs of the design rather than ninety.
+**What that bought is measured rather than asserted.** The hypotheses admit **six** of the
+fifteen programs where excluding loads outright admitted four, the two gained being `mem` and
+`mempair`, and the baseline holds for exactly those six. `loaduse` is the row separating the
+two hypotheses -- every instruction of that program is tame and the pair condition fails. The
+pin is the `baselineReach` report in `CircuitHdlTest/Riscv/PipeTiming.lean`, printing all three
+columns per program rather than a verdict; the converse it displays is a fact about this
+program set and not part of the theorem.
+
+**The two controls fail in different places and that is the point.** Restoring `!i.isLoad` to
+`tame` leaves the theorem true and reddens three rows of the report, so the report is what
+notices a hypothesis that is merely too strong. Making `pairOk` vacuous makes the theorem
+*false*, and the library fails to build at `loadUse_of_pairs`, so a hypothesis that is too
+weak is caught by the proof and never reaches the report. Both measured -- and the first of
+them only works because the three `tame_*` projections refute the negation rather than
+indexing into the conjunction. Written the obvious way (`exact h.1.1`) they fail to elaborate
+the moment a clause is added to `tame`, which turns a measurement into a build error.
+
+**Two of the three theorems remain.** The lower bound is false without a fuel hypothesis and
+with one needs the four-cycle drain to hold through stalls. Monotonicity in hazards is not yet
+*statable* here -- it needs an ordering on streams the model respects, and there is no
+candidate.
+
+Serially under `taskset -c 12`, two readings agreeing to 3%: **85.3 s** and **83.1 s** for
+`CircuitHdlTest/Riscv/PipeTiming.lean`. The pair recorded for the version before loads were
+admitted was 89.1 s and 90.6 s, and the difference is unexplained rather than attributed: what
+this patch adds to that module is fifteen model runs, which are milliseconds against the
+design runs dominating it. The module read 58.7 s over nine programs and 53.8 s before the
+driver gained its third phase; the six added programs are the rest, two of them division runs
+of 139 and 85 ticks on the design side. The measured side is hoisted out of the per-mutation
+loop -- fifteen runs of the design rather than ninety.
+
+**The 9.0 s this file recorded for the model is not a figure `scripts/profile.sh` produces**,
+and the series says it never was. Four versions of `CircuitHdl/Examples/Riscv/PipeTiming.lean`
+measured in one sitting by one method:
+
+| | |
+|---|---|
+| before any theorems | 26.4 s |
+| with the fuel lemmas | 33.2 s |
+| with the hazard-free baseline | 40.5 s |
+| with loads admitted | **42.5 s** |
+
+A file holding `import CircuitHdl.Core` alone reads **7.0 s**, so the floor here is well under
+the 12.2 s the blur section records -- this model imports neither VeIR nor the rest of the
+package. Of what remains, `simp` is 24.6 s, almost all of it in the sixteen-way `cases` the
+drain and shift proofs end on. The module is inside the per-module budget, and the reason to
+revisit the arrangement is a fifth row in that table rather than the fourth.
 
 ### What the processor owes a memory model
 
