@@ -160,6 +160,12 @@ def step (s : RiscvModel) (instr : BitVec 32) : RiscvModel :=
             | 6 => RISCV.rem b a
             | _ => RISCV.remu b a
           { s.writeReg rd r.val with pc := next }
+      else if (instr.extractLsb 31 25).toNat = 7 then
+        -- Zicond. `funct3` 5 and 7 are the two defined operations and the rest of that
+        -- `funct7` is unassigned, so the others advance as an unimplemented encoding does.
+        if f3 = 5 then { s.writeReg rd (RISCV.czeroeqz b a).val with pc := next }
+        else if f3 = 7 then { s.writeReg rd (RISCV.czeronez b a).val with pc := next }
+        else { s with pc := next }
       else
       let r : RISCV.Reg := match f3 with
         | 0 => if alt then RISCV.sub b a else RISCV.add b a

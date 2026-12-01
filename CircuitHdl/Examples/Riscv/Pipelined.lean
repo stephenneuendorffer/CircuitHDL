@@ -126,6 +126,9 @@ module! riscvPipelinedWith #[(hz : Module)]
   -- exactly one new pipeline register: `funct3` 4..7 is div, divu, rem, remu, so bit 0 clear
   -- means signed and bit 1 set means the remainder is wanted.
   reg de_isDiv : 1;
+  -- Zicond needs one bit as well: `de_f3[1]` already distinguishes `czero.eqz` from
+  -- `czero.nez`, so only "is this a conditional zero at all" has to be carried.
+  reg de_isCzero : 1;
   reg de_c : 64;
   reg de_we : 1;
 
@@ -213,11 +216,24 @@ module! riscvPipelinedWith #[(hz : Module)]
   -- `isOp` used to be the opcode alone, so an M-extension word decoded as a plain logical
   -- operation -- `idAluOp` is `{funct7[5], funct3}` and `funct7[5]` is 0 here -- and computed a
   -- bitwise answer to an arithmetic question. No program reached it, so nothing was red.
+  --
+  -- Zicond shares the opcode too, at `funct7 = 7`. **It cannot go in `riscvAlu`**: that unit's
+  -- `op` is `{funct7[5], funct3}`, a slice of the instruction rather than a translation table,
+  -- and `funct7[5]` is clear here -- so `czero.eqz` would collide with `srl` and `czero.nez`
+  -- with `and`. Widening `op` would change a port every core instantiates, to carry two
+  -- operations that are a comparison and a multiplexer. They sit in the datapath instead, and
+  -- the cost is that the ALU's symbolic theorems do not reach them.
   wire isM : 1;
   wire isDiv : 1;
+  wire isZicond : 1;
+  wire isCzero : 1;
   assign isM = (opcode == 0x33) & (idInstr[31:25] == 1);
   assign isDiv = isM & f3[2];
-  assign isOp = (opcode == 0x33) & ~isM;
+  assign isZicond = (opcode == 0x33) & (idInstr[31:25] == 7);
+  -- `funct3` 5 and 7 are the two defined operations; the rest of that `funct7` is unassigned
+  -- and falls through to no handler, as any unknown encoding does.
+  assign isCzero = isZicond & f3[2] & f3[0];
+  assign isOp = (opcode == 0x33) & ~isM & ~isZicond;
   assign isOpImm = opcode == 0x13;
   assign isLui = opcode == 0x37;
   assign isAuipc = opcode == 0x17;
@@ -237,7 +253,8 @@ module! riscvPipelinedWith #[(hz : Module)]
 
   wire idWe : 1;
   wire idAluOp : 4;
-  assign idWe = isOp | isOpImm | isLui | isAuipc | isJal | isJalr | isLoad | isCas | isDiv;
+  assign idWe = isOp | isOpImm | isLui | isAuipc | isJal | isJalr | isLoad | isCas
+            | isDiv | isCzero;
   assign idAluOp = isOp ? {idInstr[30], f3}
                  : (isOpImm ? {(f3 == 5) & idInstr[30], f3} : 0);
 
@@ -340,9 +357,21 @@ module! riscvPipelinedWith #[(hz : Module)]
                 .sgn(~de_f3[0]), .remSel(de_f3[1]), .a(exA), .b(exB),
                 .done(divDone), .y(divY));
 
-  -- What EX hands on. A division is never an atomic, so the two selects do not overlap.
+  /- ### Zicond
+
+  `czero.eqz rd, rs1, rs2` writes zero when `rs2` is zero and copies `rs1` otherwise;
+  `czero.nez` is the same test negated. One comparison serves both, with `de_f3[1]` inverting
+  the sense, which is why the decode carries a single bit for the pair. -/
+
+  wire czeroZero : 1;
+  wire czeroY : 64;
+  assign czeroZero = (exB == 0) ^ de_f3[1];
+  assign czeroY = czeroZero ? 0 : exA;
+
+  -- What EX hands on. The three are mutually exclusive by decode: an instruction is at most
+  -- one of a division, a conditional zero and an atomic.
   wire exY : 64;
-  assign exY = de_isDiv ? divY : exAddr;
+  assign exY = de_isDiv ? divY : (de_isCzero ? czeroY : exAddr);
 
   -- The two hold conditions the edge works in terms of. `holdF` covers the fetch pointer and
   -- IF/ID, `holdD` covers ID/EX; EX/MEM holds on `memBusy` alone and takes a bubble on
@@ -444,6 +473,7 @@ module! riscvPipelinedWith #[(hz : Module)]
     assign de_isStore = holdD ? de_isStore : (isStore);
     assign de_isCas = holdD ? de_isCas : (isCas);
     assign de_isDiv = holdD ? de_isDiv : (isDiv);
+    assign de_isCzero = holdD ? de_isCzero : (isCzero);
     assign de_c = holdD ? de_c : (x[rd]);
     assign de_we = holdD ? de_we : (idWe);
 

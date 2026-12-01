@@ -57,6 +57,16 @@ def sraR (rd rs1 rs2 : BitVec 5) : BitVec 32 := rT 0x20 5 rd rs1 rs2
 def orR (rd rs1 rs2 : BitVec 5) : BitVec 32 := rT 0 6 rd rs1 rs2
 def andR (rd rs1 rs2 : BitVec 5) : BitVec 32 := rT 0 7 rd rs1 rs2
 
+-- Zicond, which shares `OP`'s opcode at `funct7 = 7`.
+def czeroeqz (rd rs1 rs2 : BitVec 5) : BitVec 32 := rT 7 5 rd rs1 rs2
+def czeronez (rd rs1 rs2 : BitVec 5) : BitVec 32 := rT 7 7 rd rs1 rs2
+
+-- Two encodings this core deliberately does *not* implement, each sharing `OP`'s opcode with
+-- something it does: `mul` is the M extension's multiply half, and `funct3 = 0` at
+-- `funct7 = 7` is unassigned by Zicond. Both must advance without writing a register.
+def mulR (rd rs1 rs2 : BitVec 5) : BitVec 32 := rT 1 0 rd rs1 rs2
+def zicondReserved (rd rs1 rs2 : BitVec 5) : BitVec 32 := rT 7 0 rd rs1 rs2
+
 -- The M extension's division half, which shares `OP`'s opcode and is told apart by `funct7`.
 def divR (rd rs1 rs2 : BitVec 5) : BitVec 32 := rT 1 4 rd rs1 rs2
 def divuR (rd rs1 rs2 : BitVec 5) : BitVec 32 := rT 1 5 rd rs1 rs2
@@ -252,6 +262,38 @@ def pDiv : List (BitVec 32) :=
     remuR 4 1 2,            -- back to back: `req` never falls between the two
     addR 5 3 4,             -- 16, forwarded out of EX/MEM behind a division
     addi 6 0 (-100), divR 7 6 2 ]   -- -100 / 7 = -14, truncating toward zero
+
+/-- Both Zicond operations against both outcomes of their condition, and an instruction
+reading a conditional zero out of the forwarding network.
+
+`x1` is the copied value and `x2`/`x3` the two conditions, so the four conditional moves cover
+the whole truth table of `(operation, condition is zero)` -- which is the entire input space
+once the copied value is treated as opaque, since neither operation inspects it. -/
+def pCzero : List (BitVec 32) :=
+  [ addi 1 0 42, addi 2 0 0, addi 3 0 7,
+    czeroeqz 4 1 2,         -- condition zero: write 0
+    czeroeqz 5 1 3,         -- condition non-zero: copy 42
+    czeronez 6 1 2,         -- condition zero: copy 42
+    czeronez 7 1 3,         -- condition non-zero: write 0
+    addR 8 5 6 ]            -- 84, forwarded out of EX/MEM behind a conditional zero
+
+/-- The two unimplemented encodings that share `OP`'s opcode, each of which must leave its
+destination register alone.
+
+Without the `funct7` tests in `isOp` both decode as a plain logical operation -- `idAluOp` is
+`{funct7[5], funct3}` and `funct7[5]` is clear in each -- so each would write the sum of its
+operands. **No other program distinguishes that**, measured: deleting either test from the
+design leaves every other program in the suite green, because a division and a conditional
+zero both override the ALU result in EX whatever the decode said about them. The only
+observable consequence is an encoding that should write nothing writing something, which needs
+such an encoding in a program.
+
+`x1` is preloaded and read afterwards so a spurious write shows up twice over. -/
+def pUnimpl : List (BitVec 32) :=
+  [ addi 1 0 111, addi 2 0 6, addi 3 0 3,
+    mulR 1 2 3,             -- must not write: x1 stays 111, not 9
+    zicondReserved 4 2 3,   -- must not write: x4 stays 0, not 9
+    addR 5 1 2 ]            -- 117, so a clobbered x1 propagates
 
 /-- A division entering EX on the tick an atomic enters MEM, which is the only way to get
 `exBusy` and `memBusy` high together, plus both zero-divisor answers.

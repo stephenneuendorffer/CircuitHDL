@@ -108,7 +108,7 @@ the mesh's first switch closed exactly such a loop while simulating correctly on
 #guard riscvPipelined.settleOrder.unresolved = []
 #guard riscvPipelined.arrays = [(`x, [32], 64)]
 #guard riscvPipelined.mems = []
-#guard ((riscvPipelined.body.filter (!Process.isSequential ·)).flatMap Process.body).length = 123
+#guard ((riscvPipelined.body.filter (!Process.isSequential ·)).flatMap Process.body).length = 127
 
 -- The lowered pair, pinned for the mesh's reason: the numbers may move, but not silently.
 --
@@ -127,8 +127,12 @@ the mesh's first switch closed exactly such a loop while simulating correctly on
 -- registers in `riscvDiv` itself -- pinned separately in `CircuitHdlTest/Riscv/Div.lean` --
 -- and `de_isDiv` to carry the opcode into EX. A sixty-six-cycle operation costs about as much
 -- area as the whole five-stage control path, which is the trade a divider is.
+--
+-- Zicond is 1 register and 19 operations on top, 89 to 90 and 1095 to 1114 -- `de_isCzero`,
+-- a 64-bit comparison against zero and a multiplexer. The contrast with the divider is the
+-- point of putting both in one patch: two instructions for a twentieth of what four cost.
 #guard ((VeirBridge.of riscvPipelined).map (fun b => (b.info.regs.size, b.info.ops.size)))
-         = some (89, 1095)
+         = some (90, 1114)
 
 -- The hazard unit stands alone as well, which is what lets `CircuitHdlTest/Riscv/Hazard.lean`
 -- check the policy without a datapath around it.
@@ -391,7 +395,8 @@ subtractor's result is read and the 65-bit datapath would be exercised without b
 What `pDivCas` adds over it is a stall interaction, which is the same in both semantics. -/
 
 private def divRuns : List (String × List (BitVec 32) × Nat × Nat) :=
-  [ ("div", pDiv, 7, 210), ("divcas", pDivCas, 8, 150) ]
+  [ ("div", pDiv, 7, 210), ("divcas", pDivCas, 8, 150), ("czero", pCzero, 8, 24),
+    ("unimpl", pUnimpl, 6, 22) ]
 
 private def divReport (s : Sim) (which : List (String × List (BitVec 32) × Nat × Nat)) :
     String :=
@@ -401,15 +406,18 @@ private def divReport (s : Sim) (which : List (String × List (BitVec 32) × Nat
 /--
 info: div: ok
 divcas: ok
+czero: ok
+unimpl: ok
 -/
 #guard_msgs in
 #eval IO.println (divReport riscvPipelined divRuns)
 
 /--
 info: div: ok
+czero: ok
 -/
 #guard_msgs in
-#eval IO.println (divReport pipeNet (divRuns.take 1))
+#eval IO.println (divReport pipeNet [divRuns[0]!, divRuns[2]!])
 
 /-! ### What a division costs, which is sixty-six cycles
 
@@ -432,7 +440,7 @@ Two of the four gaps below are not sixty-six, and both are the point:
   design's header says what `take` buys instead. -/
 
 private def divTiming : String :=
-  String.intercalate "\n" (divRuns.map fun (name, prog, instrs, ticks) =>
+  String.intercalate "\n" ((divRuns.take 2).map fun (name, prog, instrs, ticks) =>
     match retireTraceAt riscvPipelined prog ticks with
     | none => s!"{name}: failed"
     | some (got, _) =>

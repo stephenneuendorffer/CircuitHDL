@@ -1756,16 +1756,46 @@ make the latency depend on the operand *values* --
 with the datapath deleted, so a data-dependent latency is precisely what it cannot see. The
 fixed sixty-six is what keeps the model and the design able to agree at all.
 
+#### Zicond, which shares the opcode and could not share the ALU
+
+`czero.eqz` writes zero when its second operand is zero and copies its first otherwise;
+`czero.nez` is the same test negated. `Veir.Data.RISCV` defines both, so they stand on the same
+third-party specification the divider and the ALU theorems do.
+
+**They are in the datapath rather than in `riscvAlu`, and the encoding is why.** That unit's
+`op` is `{funct7[5], funct3}` -- a slice of the instruction rather than a translation table,
+which is the property `CircuitHdlTest/Riscv/Alu.lean` is built around. Zicond is `funct7 = 7`,
+whose bit 5 is clear, so `czero.eqz` collides with `srl` and `czero.nez` with `and`. Widening
+`op` would change a port all three cores instantiate in order to carry a comparison and a
+multiplexer. The cost accepted is that the ALU's ten symbolic theorems do not reach these two,
+which are checked behaviourally against veir through `RiscvModel` instead.
+
+One comparison serves both operations, with `de_f3[1]` inverting the sense, so the decode
+carries a single bit for the pair. Two mutations, each falsifying `pCzero` and nothing else:
+dropping the inversion, and testing the copied operand rather than the condition.
+
+**Excluding either extension's `funct7` from `isOp` was CLEAN, and a six-instruction program
+fixed that.** Both exclusions looked load-bearing and neither was: a division and a conditional
+zero override the ALU result in EX whatever the decode said, so deleting either test left the
+whole suite green. What they actually govern is an *unimplemented* encoding sharing the
+opcode -- the M extension's multiply half, and Zicond's unassigned `funct3` values -- which
+must advance without writing and would otherwise write a logical result. No program contained
+one. `pUnimpl` does, and now falsifies both mutations on its own.
+
 #### Cost and size
 
-123 combinational statements against the single-cycle core's 74, and **89 `seq.firreg`s and
-1095 operations against 33 and 737** -- all pinned in `CircuitHdlTest/Riscv/Pipelined.lean`,
+127 combinational statements against the single-cycle core's 74, and **90 `seq.firreg`s and
+1114 operations against 33 and 737** -- all pinned in `CircuitHdlTest/Riscv/Pipelined.lean`,
 which is where to read the current pair. The register count is where a pipeline shows: 32 are
 the file, which both designs have. Synchronous memory accounts for two of the registers and
 three of the operations, and the divider for twelve and ninety-two -- eleven of those registers
 being `riscvDiv` itself, pinned separately in `CircuitHdlTest/Riscv/Div.lean`, and the twelfth
 `de_isDiv`. A sixty-six-cycle operation costs about what the whole five-stage control path
 does, which is the trade a divider is.
+
+**Zicond is one register and nineteen operations**, and the contrast with the divider is worth
+the comparison: two instructions for a twentieth of what four cost, because a conditional zero
+is a comparison and a multiplexer where a division is a sequencer and a 65-bit subtractor.
 
 **These numbers were prose here and had already drifted**, reading 72 and 795 against the
 pinned 77 and 1003 -- the compare-and-swap work moved them and nothing noticed, which is the
@@ -2206,13 +2236,18 @@ than of either attempt. Both retire at a shade over nine instructions every ten 
 
 Four things about the backend cost time, each recorded at length in `scripts/veirblur.sh`:
 
-- **`llvm.select` lowers to `CZERO_EQZ`**, from the Zicond extension, and no flag selects the
-  target features -- `veir2mir` emits `+zicond` among them, so LLVM 18 assembles the instruction
-  without complaint. **The reason to avoid it is `riscvPipelined`, not the toolchain**: the core
-  implements RV64I, decodes no Zicond opcode, and would advance past the instruction as an
-  unimplemented one. The generator writes its four clamps as `llvm.zext` of an `icmp` instead,
-  which lowers to `xor`/`sltiu`. Had no branchless spelling been available the comparison would
-  have been between two clamp *strategies* rather than two codegens.
+- **`llvm.select` lowers to `CZERO_EQZ`**, from the Zicond extension, and the target features
+  are selected by nothing -- `veir2mir` emits `+zicond` among them, so LLVM 18 assembles the
+  instruction without complaint. The generator writes its four clamps as `llvm.zext` of an
+  `icmp` instead, which lowers to `xor`/`sltiu`. Had a branchless spelling been unavailable the
+  comparison would have been between two clamp *strategies* rather than two codegens.
+
+  **The reason for avoiding `CZERO_EQZ` has since expired and the generator has not changed.**
+  It was that `riscvPipelined` implemented RV64I alone and would advance past the instruction
+  as an unimplemented one; the core decodes Zicond now. Regenerating with `llvm.select` would
+  be a shorter clamp and a different measurement, and the committed figures in
+  `CircuitHdlTest/Riscv/Blur.lean` are against the `xor`/`sltiu` spelling. Changing it means
+  re-running `scripts/veirblur.sh` and re-pinning both instruction counts.
 - **`-p=riscv` stops before register allocation**, so LLVM's `llc` finishes the job over eight
   explicitly named passes. Pass names drift between LLVM releases -- the coalescer is
   `register-coalescer` here and was `simple-register-coalescing` as recently as 15 -- and an
