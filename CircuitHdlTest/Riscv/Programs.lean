@@ -57,6 +57,12 @@ def sraR (rd rs1 rs2 : BitVec 5) : BitVec 32 := rT 0x20 5 rd rs1 rs2
 def orR (rd rs1 rs2 : BitVec 5) : BitVec 32 := rT 0 6 rd rs1 rs2
 def andR (rd rs1 rs2 : BitVec 5) : BitVec 32 := rT 0 7 rd rs1 rs2
 
+-- The M extension's division half, which shares `OP`'s opcode and is told apart by `funct7`.
+def divR (rd rs1 rs2 : BitVec 5) : BitVec 32 := rT 1 4 rd rs1 rs2
+def divuR (rd rs1 rs2 : BitVec 5) : BitVec 32 := rT 1 5 rd rs1 rs2
+def remR (rd rs1 rs2 : BitVec 5) : BitVec 32 := rT 1 6 rd rs1 rs2
+def remuR (rd rs1 rs2 : BitVec 5) : BitVec 32 := rT 1 7 rd rs1 rs2
+
 def addi (rd rs1 : BitVec 5) (imm : BitVec 12) : BitVec 32 := iT 0x13 0 rd rs1 imm
 def slti (rd rs1 : BitVec 5) (imm : BitVec 12) : BitVec 32 := iT 0x13 2 rd rs1 imm
 def sltiu (rd rs1 : BitVec 5) (imm : BitVec 12) : BitVec 32 := iT 0x13 3 rd rs1 imm
@@ -222,6 +228,44 @@ def pCasSlot : List (BitVec 32) :=
     addi 7 0 3, addi 8 0 4, addi 9 0 5,
     addi 10 0 6, addi 11 0 7, addi 12 0 8,
     addi 13 0 9, amocas 3 4 1, ld 14 1 0 ]
+
+/-! ### The division programs, which are deliberately not in the table below
+
+`programs` is run by all three cores, and **only the five-stage core implements the M
+extension**. Putting a division in it would hand a word to the single-cycle core and to the
+three-issue one that neither decodes, where `RiscvModel` now says what it means -- so the two
+would disagree about an instruction that is not a bug in either. They live here rather than in
+the test module because the encoders do.
+
+The arithmetic corners are *not* what these are for. `CircuitHdlTest/Riscv/Div.lean` covers
+those exhaustively against `Veir.Data.RISCV`, at a cost of one small module rather than
+sixty-five ticks of a hundred-statement datapath per division. What a program has to show is
+the integration: that the opcode decodes, that the stall holds the right stages, that the
+answer reaches the register file, and that the handshake survives the two arrangements the
+divider's header says are difficult. -/
+
+/-- Decode, both signednesses, a division immediately after a division, and an instruction
+reading a division's result out of the forwarding network. -/
+def pDiv : List (BitVec 32) :=
+  [ addi 1 0 100, addi 2 0 7,
+    divuR 3 1 2,            -- 100 / 7 = 14
+    remuR 4 1 2,            -- back to back: `req` never falls between the two
+    addR 5 3 4,             -- 16, forwarded out of EX/MEM behind a division
+    addi 6 0 (-100), divR 7 6 2 ]   -- -100 / 7 = -14, truncating toward zero
+
+/-- A division entering EX on the tick an atomic enters MEM, which is the only way to get
+`exBusy` and `memBusy` high together, plus both zero-divisor answers.
+
+The overlap is cheap rather than dangerous, and measuring it is what corrected the divider's
+header: a division entering EX as an atomic enters MEM runs through the atomic's busy cycle, so
+it costs the pipeline sixty-five ticks where an isolated one costs sixty-six. `exBusy` bubbles
+EX/MEM, so the atomic is gone a tick later and the two never contend again. -/
+def pDivCas : List (BitVec 32) :=
+  [ addi 1 0 0x40, addi 2 0 55, sd 1 2 0,
+    addi 3 0 55, addi 4 0 99,
+    amocas 3 4 1,           -- two cycles in MEM
+    divuR 5 2 0,            -- enters EX as the atomic enters MEM; divisor x0 is zero
+    remuR 6 2 0 ]           -- remainder by zero is the dividend
 
 /-- Each program with a name and a tick count that carries it past its last instruction. -/
 def programs : List (String × List (BitVec 32) × Nat) :=

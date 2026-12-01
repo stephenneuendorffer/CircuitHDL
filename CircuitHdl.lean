@@ -32,6 +32,7 @@ import CircuitHdl.Examples.Mesh
 import CircuitHdl.Examples.Blur.AbstractBlurModel
 import CircuitHdl.Examples.Blur
 import CircuitHdl.Examples.Riscv.Alu
+import CircuitHdl.Examples.Riscv.Div
 import CircuitHdl.Examples.Riscv.Hazard
 import CircuitHdl.Examples.Riscv.Issue
 import CircuitHdl.Examples.Riscv.Pipelined
@@ -113,6 +114,9 @@ language they need:
 - `CircuitHdl.Examples.Riscv.Hazard` -- the forwarding, interlock and flush policy of the
                                       pipeline, as a unit of its own so it can be checked over
                                       every case rather than over the cases a program reaches
+- `CircuitHdl.Examples.Riscv.Div` -- a restoring radix-2 divider, the M extension's four
+                                      division instructions and the first operation here that
+                                      takes more than one cycle to compute a value
 - `CircuitHdl.Examples.Riscv.Pipelined` -- the same instruction set and the same boundary in
                                       five stages, over a hazard unit supplied as a parameter
 -/

@@ -1639,14 +1639,138 @@ are registered outputs that depend on nothing the memory returns, so there is no
 the asynchronous version needed a settle before it could learn `daddr`, and this one needs one
 only to read the retirement.
 
+#### The divider, and a specification this package did not write
+
+`CircuitHdl/Examples/Riscv/Div.lean` is a restoring radix-2 divider -- the M extension's four
+division instructions, sixty-four iterations, one quotient bit a cycle. It is the first
+operation here that takes more than one cycle to compute a *value*, where `amocas.d`'s two MEM
+cycles are two accesses to one port.
+
+**The specification is `../veir`'s, and all four of its functions are RISC-V-correct at every
+corner.** Checked by evaluation before anything was built, which is what decided the design:
+
+| | |
+|---|---|
+| `divu x 0`, `div x 0` | all ones |
+| `remu x 0`, `rem x 0` | the dividend |
+| `div (-2^63) (-1)` | `-2^63`, wrapping, with no trap |
+| `7 / -2`, `7 % -2` | `-3` and `1` -- truncation toward zero, the remainder taking the dividend's sign |
+
+So this result sits with `CircuitHdlTest/Riscv/Alu.lean` rather than with `amocas.d`: veir
+carries no memory instructions, so the atomic can only ever be compared against a model written
+beside it in this package.
+
+**The language's `/` cannot be used for it, and not only because the operation is
+multi-cycle.** `BinOp.apply` returns `Option` and `Expr.eval` raises `divideByZero`, so a zero
+divisor is a *refusal* where RISC-V defines an answer. A design built on the operator would
+fail to simulate on an input the ISA calls ordinary.
+
+**The remainder register is 65 bits.** The invariant is `rem < dvsr`, and `dvsr` reaches
+`2^64 - 1`, so `(rem <<< 1) ||| bit` needs the sixty-fifth. A 64-bit one is wrong only on
+divisors above `2^63` -- a class of input no hand-chosen vector set reaches by accident, which
+is why `corners` in the test file carries three pairs for it alone.
+
+**The two corners are not symmetric, and the account of them here was wrong first.** Overflow
+needs no special case: negating `-2^63` wraps to itself, the divisor's magnitude is 1, and
+`negQ` is `1 xor 1 = 0`, so the unsigned answer `2^63` is already the bit pattern RISC-V asks
+for. A zero divisor does need one -- far more narrowly than it looks. With `dvsr = 0` every
+comparison succeeds, so the quotient fills with ones and the remainder ends holding the
+dividend, which is already both right answers. The one exception is a **signed** division of a
+**negative** dividend, where `bNeg` is low and the sign fixup negates the all-ones quotient to
+`1`. Measured by deleting the case: it breaks the signed quotient by zero and **nothing else**
+-- not the unsigned quotient, and not the remainder at either signedness. The first version of
+this paragraph claimed the reverse, having reasoned about the loop instead of running it.
+
+**The handshake has two wires, one simpler protocol is wrong, and the other is CLEAN.** `req`
+is a level, high while the division sits in EX, and `take` says the answer has been consumed.
+Both alternatives were *run*, and the write-up here before they were is the reason to run them:
+
+- A `done` *level* cleared by `~req` never clears between two adjacent divisions, because `req`
+  does not fall between them -- the second division retires the first's result. Measured: both
+  division programs fail, every other program passes.
+- A `done` *pulse* is **clean**. The argument against it was that EX cannot advance while MEM
+  is busy, so a pulse arriving then would be lost and the division restart. It cannot arrive
+  then: `exBusy` bubbles EX/MEM at every edge, so an atomic has left MEM one tick after a
+  division *starts* and is sixty-four ticks gone when it finishes. Nothing in the suite sees it.
+
+So `take` buys independence from the parent rather than correctness against any program here,
+and that is what the file says -- `adaptWidth`'s widening branch again: unreached, kept, and
+labelled. Note which direction the error ran. The prose asserting a protocol was load-bearing
+was written from a reading of the pipeline and was wrong about the pipeline.
+
+**The stall is owned by the datapath, not by `riscvHazard`.** `exBusy` is a structural busy --
+has the unit finished -- where the hazard unit decides policy, and routing it through would
+widen that unit's ports and the exhaustive survey over it to express a fact the policy has no
+say in. It is one stage shallower than `memBusy`: EX holds and EX/MEM bubbles, where a busy MEM
+holds EX/MEM too and bubbles MEM/WB.
+
+**Adding the opcode was also a fidelity fix.** `isOp` was `opcode == 0x33` with no `funct7`
+test, so an M-extension word decoded as a plain logical operation -- `idAluOp` is
+`{funct7[5], funct3}` and `funct7[5]` is 0 there -- and answered an arithmetic question
+bitwise. No program reached it, so nothing was red. The multiply half stays unimplemented and
+advances as any unknown opcode does.
+
+**The other two cores still have that defect and were deliberately left alone.** The
+single-cycle core and the three-issue one decode an M-extension word as a logical operation,
+and `RiscvModel` now says what the four division instructions mean, so the two would disagree
+if either were ever handed one. They are not, and each refuses differently: the three-issue
+core's driver carries the `#guard` that a shared program have either a budget or an explicit
+exclusion, so a division added without a decision fails to compile, while the single-cycle
+core runs the shared list *unconditionally* and would simply report the mismatch. Both are
+loud, which is what matters. Fixing the decode in a core that implements none of the extension
+is a change with no behaviour behind it, which is why it was not made.
+
+**The division programs are deliberately outside the shared list.** `programs` is run by all
+three cores and only the five-stage one implements the M extension, so a division in it would
+make the other two disagree with `RiscvModel` about an instruction that is not a bug in either.
+This is the opposite failure to the one the shared list was created for -- there, the pipelined
+core kept its own seven programs and its missing `amocas.d` went unnoticed -- so the rule is
+that a program is shared when every core can run it and not by default.
+
+**A division costs sixty-six cycles, and one measurement is sixty-five.** Read off the
+retirement trace: `pDiv` retires at `[4, 5, 71, 137, 138, 139, 205]`, so a division behind a
+division pays the full sixty-six and the instruction *after* one retires a single tick later --
+a consumer of a quotient is served by ordinary forwarding and waits for nothing extra.
+`pDivCas` retires its atomic at 12 and its first division at 77, which is **65**: the division
+entered EX as the atomic entered MEM and ran through the atomic's busy cycle, so one tick is
+paid by both at once.
+
+Five mutations, all caught, over 92 corner divisions and 120 pseudo-random ones:
+
+| | corner | random |
+|---|---|---|
+| `noRemSign` | 5 | 14 |
+| `noZero` | 2 | 0 |
+| `strictCmp` | 32 | **0** |
+| `invBit` | 38 | 60 |
+| `shortCount` | 50 | 100 |
+
+**`strictCmp` is caught by the corners and by none of the random sweep**, which is the argument
+for keeping both: `>` for `>=` is wrong only on a step that divides exactly, and two uniform
+64-bit draws never do. It is the blur's `noLeft`/`noRight` lesson again -- a property set and a
+sampled set fail on disjoint things, and which is which is not obvious before measuring.
+
+**No early exit, deliberately.** Skipping leading zeros is what a real divider does and would
+make the latency depend on the operand *values* --
+`CircuitHdl/Examples/Riscv/PipeTiming.lean` predicts a program's cost from the control path
+with the datapath deleted, so a data-dependent latency is precisely what it cannot see. The
+fixed sixty-six is what keeps the model and the design able to agree at all.
+
 #### Cost and size
 
-92 combinational statements against the single-cycle core's 71, and **72 `seq.firreg`s and 795
-operations against 33 and 660**. The register count is where a pipeline shows: 32 of the 70 are
-the file, which both designs have, so the pipeline registers are 39 against 1. The operation
-count moves by a fifth, because a pipeline does not compute more -- it computes the same things
-further apart. Synchronous memory accounts for two of the registers and three of the operations. All
-pinned in `CircuitHdlTest/Riscv/Pipelined.lean`.
+123 combinational statements against the single-cycle core's 74, and **89 `seq.firreg`s and
+1095 operations against 33 and 737** -- all pinned in `CircuitHdlTest/Riscv/Pipelined.lean`,
+which is where to read the current pair. The register count is where a pipeline shows: 32 are
+the file, which both designs have. Synchronous memory accounts for two of the registers and
+three of the operations, and the divider for twelve and ninety-two -- eleven of those registers
+being `riscvDiv` itself, pinned separately in `CircuitHdlTest/Riscv/Div.lean`, and the twelfth
+`de_isDiv`. A sixty-six-cycle operation costs about what the whole five-stage control path
+does, which is the trade a divider is.
+
+**These numbers were prose here and had already drifted**, reading 72 and 795 against the
+pinned 77 and 1003 -- the compare-and-swap work moved them and nothing noticed, which is the
+same failure the mesh's operation count had. They are attributed to the pin now rather than
+restated.
 
 Measured serially under `taskset -c 12`: 26.3 s for `CircuitHdlTest/Riscv/Hazard.lean`, 21.5 s
 for `CircuitHdlTest/Riscv/Pipelined.lean`, 8.4 s for the design. All inside the per-module

@@ -148,6 +148,19 @@ def step (s : RiscvModel) (instr : BitVec 32) : RiscvModel :=
   let next := s.pc + 4
   match opcode with
   | 0x33 =>
+      -- `funct7 = 1` is the M extension sharing this opcode. Only `funct3` 4..7 -- the four
+      -- division instructions -- are implemented; the multiply half below 4 falls through and
+      -- advances, which is what the design does with any opcode it does not know.
+      if (instr.extractLsb 31 25).toNat = 1 then
+        if f3 < 4 then { s with pc := next }
+        else
+          let r : RISCV.Reg := match f3 with
+            | 4 => RISCV.div b a
+            | 5 => RISCV.divu b a
+            | 6 => RISCV.rem b a
+            | _ => RISCV.remu b a
+          { s.writeReg rd r.val with pc := next }
+      else
       let r : RISCV.Reg := match f3 with
         | 0 => if alt then RISCV.sub b a else RISCV.add b a
         | 1 => RISCV.sll b a

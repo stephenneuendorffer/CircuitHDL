@@ -34,6 +34,7 @@ import CircuitHdlTest.Blur.AbstractBlurModel
 import CircuitHdlTest.Blur
 import CircuitHdlTest.Riscv.Alu
 import CircuitHdlTest.Riscv.Model
+import CircuitHdlTest.Riscv.Div
 import CircuitHdlTest.Riscv.Programs
 import CircuitHdlTest.Riscv.Hazard
 import CircuitHdlTest.Riscv.Pipelined
@@ -131,6 +132,9 @@ pins the width-error messages, and `#guard` forces evaluation of the simulations
                                 design's
 - `CircuitHdlTest.Riscv.Programs` -- the RV64I encoders and the seven programs, shared by both
                                 cores so the two results are over one instruction stream
+- `CircuitHdlTest.Riscv.Div` -- the radix-2 divider against `Veir.Data.RISCV`'s four division
+                                functions, over the corners a program cannot reach and a
+                                pseudo-random sweep, plus five one-site mutations of it
 - `CircuitHdlTest.Riscv.Hazard` -- the pipeline's hazard policy over every case it can
                                 distinguish, and the bent twins each control is built from
 - `CircuitHdlTest.Riscv.Pipelined` -- the five-stage core compared at *retirement* rather than

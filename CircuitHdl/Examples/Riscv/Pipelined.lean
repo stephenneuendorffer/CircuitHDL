@@ -7,6 +7,7 @@
 import CircuitHdl.Core
 import CircuitHdl.Syntax
 import CircuitHdl.Examples.Riscv.Alu
+import CircuitHdl.Examples.Riscv.Div
 import CircuitHdl.Examples.Riscv.Hazard
 
 /-!
@@ -121,6 +122,10 @@ module! riscvPipelinedWith #[(hz : Module)]
   reg de_isLoad : 1;
   reg de_isStore : 1;
   reg de_isCas : 1;
+  -- The divider's two control bits are `de_f3`, which is already carried, so a division needs
+  -- exactly one new pipeline register: `funct3` 4..7 is div, divu, rem, remu, so bit 0 clear
+  -- means signed and bit 1 set means the remainder is wanted.
+  reg de_isDiv : 1;
   reg de_c : 64;
   reg de_we : 1;
 
@@ -200,7 +205,19 @@ module! riscvPipelinedWith #[(hz : Module)]
   wire isLoad : 1;
   wire isStore : 1;
   wire isCas : 1;
-  assign isOp = opcode == 0x33;
+  -- The M extension shares `OP`'s opcode and is told apart by `funct7`. Only the division half
+  -- is implemented; `funct3` below 4 is the multiply family and falls through to no handler at
+  -- all, which is how this core treats any opcode it does not know.
+  --
+  -- Excluding `isM` from `isOp` is a fidelity fix as much as a precondition for the divider.
+  -- `isOp` used to be the opcode alone, so an M-extension word decoded as a plain logical
+  -- operation -- `idAluOp` is `{funct7[5], funct3}` and `funct7[5]` is 0 here -- and computed a
+  -- bitwise answer to an arithmetic question. No program reached it, so nothing was red.
+  wire isM : 1;
+  wire isDiv : 1;
+  assign isM = (opcode == 0x33) & (idInstr[31:25] == 1);
+  assign isDiv = isM & f3[2];
+  assign isOp = (opcode == 0x33) & ~isM;
   assign isOpImm = opcode == 0x13;
   assign isLui = opcode == 0x37;
   assign isAuipc = opcode == 0x17;
@@ -220,7 +237,7 @@ module! riscvPipelinedWith #[(hz : Module)]
 
   wire idWe : 1;
   wire idAluOp : 4;
-  assign idWe = isOp | isOpImm | isLui | isAuipc | isJal | isJalr | isLoad | isCas;
+  assign idWe = isOp | isOpImm | isLui | isAuipc | isJal | isJalr | isLoad | isCas | isDiv;
   assign idAluOp = isOp ? {idInstr[30], f3}
                  : (isOpImm ? {(f3 == 5) & idInstr[30], f3} : 0);
 
@@ -294,6 +311,47 @@ module! riscvPipelinedWith #[(hz : Module)]
   wire exAddr : 64;
   assign exAddr = de_isCas ? exA : aluY;
 
+  /- ### The divider, and the stall it owns
+
+  A division occupies EX for sixty-five cycles beyond the one every instruction spends there.
+  `exBusy` is that occupancy, and it is **owned by the datapath rather than by `riscvHazard`**
+  for the reason `memBusy` is: it is a structural busy, decided by whether a unit has finished,
+  where the hazard unit decides *policy*. Routing it through the unit would widen that unit's
+  ports and the exhaustive survey in `CircuitHdlTest/Riscv/Hazard.lean` with it, to express a
+  fact the policy has no say in.
+
+  It is one stage shallower than `memBusy`: EX holds, so EX/MEM takes a bubble, where a busy
+  MEM holds EX/MEM too and bubbles MEM/WB.
+
+  `take` tells the divider its answer has been consumed, which is the cycle EX actually
+  advances. Nothing else can tell it -- see the handshake section of
+  `CircuitHdl/Examples/Riscv/Div.lean` for the two simpler protocols that break, one of them
+  only when a division and an atomic are in flight together. -/
+
+  wire divReq : 1;
+  wire divDone : 1;
+  wire divY : 64;
+  wire divTake : 1;
+  wire exBusy : 1;
+  assign divReq = de_valid & de_isDiv;
+  assign exBusy = divReq & ~divDone;
+  assign divTake = ~memBusy & ~exBusy;
+  riscvDiv dvu (.clk(clk), .rst(rst), .req(divReq), .take(divTake),
+                .sgn(~de_f3[0]), .remSel(de_f3[1]), .a(exA), .b(exB),
+                .done(divDone), .y(divY));
+
+  -- What EX hands on. A division is never an atomic, so the two selects do not overlap.
+  wire exY : 64;
+  assign exY = de_isDiv ? divY : exAddr;
+
+  -- The two hold conditions the edge works in terms of. `holdF` covers the fetch pointer and
+  -- IF/ID, `holdD` covers ID/EX; EX/MEM holds on `memBusy` alone and takes a bubble on
+  -- `exBusy`, because a busy EX has produced nothing for it yet.
+  wire holdF : 1;
+  wire holdD : 1;
+  assign holdF = stall | memBusy | exBusy;
+  assign holdD = memBusy | exBusy;
+
   wire taken : 1;
   wire target : 64;
   wire exLink : 64;
@@ -349,57 +407,58 @@ module! riscvPipelinedWith #[(hz : Module)]
   always @(posedge clk) {
     -- A taken branch redirects; a stall holds the fetch pointer so the same instruction is
     -- fetched again next tick.
-    assign pc = rst ? 0 : (taken ? target : ((stall | memBusy) ? pc : pc + 4));
+    assign pc = rst ? 0 : (taken ? target : (holdF ? pc : pc + 4));
 
     -- `flushIF` rather than `taken`: the policy unit decides which stages a redirect kills, and
     -- reading `taken` here instead would leave that decision stated in two places. It was
     -- written that way first, and the `.flushOne` control was *clean* as a result -- the unit's
     -- `flushIF` output had no reader, so breaking it changed nothing. A control that cannot
     -- fail is what found it.
-    assign fd_valid = rst ? 0 : (flushIF ? 0 : ((stall | memBusy) ? fd_valid : 1));
-    assign fd_pc = (rst | stall | memBusy) ? fd_pc : pc;
+    assign fd_valid = rst ? 0 : (flushIF ? 0 : (holdF ? fd_valid : 1));
+    assign fd_pc = (rst | holdF) ? fd_pc : pc;
     -- The buffer catches whatever is on the port while ID is stalled, and `fd_held` routes ID
     -- to it next cycle. `idInstr` rather than `instr` so a stall lasting two cycles keeps the
     -- word it started with.
     assign fd_instr = idInstr;
-    assign fd_held = rst ? 0 : (flushIF ? 0 : (stall | memBusy));
+    assign fd_held = rst ? 0 : (flushIF ? 0 : holdF);
 
     -- ID/EX takes a bubble on a flush *and* on a stall: the stalled instruction stays in ID, so
     -- EX has nothing to do next tick.
-    assign de_valid = rst ? 0 : (memBusy ? de_valid : ((flushID | stall) ? 0 : fd_valid));
-    assign de_pc = memBusy ? de_pc : (fd_pc);
-    assign de_rs1 = memBusy ? de_rs1 : (rs1);
-    assign de_rs2 = memBusy ? de_rs2 : (rs2);
-    assign de_rd = memBusy ? de_rd : (rd);
-    assign de_a = memBusy ? de_a : (idA);
-    assign de_b = memBusy ? de_b : (idB);
-    assign de_imm = memBusy ? de_imm : (imm);
-    assign de_aluOp = memBusy ? de_aluOp : (idAluOp);
-    assign de_f3 = memBusy ? de_f3 : (f3);
-    assign de_isOp = memBusy ? de_isOp : (isOp);
-    assign de_isLui = memBusy ? de_isLui : (isLui);
-    assign de_isAuipc = memBusy ? de_isAuipc : (isAuipc);
-    assign de_isJal = memBusy ? de_isJal : (isJal);
-    assign de_isJalr = memBusy ? de_isJalr : (isJalr);
-    assign de_isBr = memBusy ? de_isBr : (isBr);
-    assign de_isLoad = memBusy ? de_isLoad : (isLoad);
-    assign de_isStore = memBusy ? de_isStore : (isStore);
-    assign de_isCas = memBusy ? de_isCas : (isCas);
-    assign de_c = memBusy ? de_c : (x[rd]);
-    assign de_we = memBusy ? de_we : (idWe);
+    assign de_valid = rst ? 0 : (holdD ? de_valid : ((flushID | stall) ? 0 : fd_valid));
+    assign de_pc = holdD ? de_pc : (fd_pc);
+    assign de_rs1 = holdD ? de_rs1 : (rs1);
+    assign de_rs2 = holdD ? de_rs2 : (rs2);
+    assign de_rd = holdD ? de_rd : (rd);
+    assign de_a = holdD ? de_a : (idA);
+    assign de_b = holdD ? de_b : (idB);
+    assign de_imm = holdD ? de_imm : (imm);
+    assign de_aluOp = holdD ? de_aluOp : (idAluOp);
+    assign de_f3 = holdD ? de_f3 : (f3);
+    assign de_isOp = holdD ? de_isOp : (isOp);
+    assign de_isLui = holdD ? de_isLui : (isLui);
+    assign de_isAuipc = holdD ? de_isAuipc : (isAuipc);
+    assign de_isJal = holdD ? de_isJal : (isJal);
+    assign de_isJalr = holdD ? de_isJalr : (isJalr);
+    assign de_isBr = holdD ? de_isBr : (isBr);
+    assign de_isLoad = holdD ? de_isLoad : (isLoad);
+    assign de_isStore = holdD ? de_isStore : (isStore);
+    assign de_isCas = holdD ? de_isCas : (isCas);
+    assign de_isDiv = holdD ? de_isDiv : (isDiv);
+    assign de_c = holdD ? de_c : (x[rd]);
+    assign de_we = holdD ? de_we : (idWe);
 
-    assign em_valid = rst ? 0 : (memBusy ? em_valid : de_valid);
-    assign em_pc = memBusy ? em_pc : (de_pc);
-    assign em_rd = memBusy ? em_rd : (de_rd);
-    assign em_we = memBusy ? em_we : (de_we);
-    assign em_isLoad = memBusy ? em_isLoad : (de_isLoad);
-    assign em_isStore = memBusy ? em_isStore : (de_isStore);
-    assign em_isCas = memBusy ? em_isCas : (de_isCas);
-    assign em_c = memBusy ? em_c : (de_c);
-    assign em_isLink = memBusy ? em_isLink : (de_isJal | de_isJalr);
-    assign em_aluY = memBusy ? em_aluY : (exAddr);
-    assign em_link = memBusy ? em_link : (exLink);
-    assign em_sdata = memBusy ? em_sdata : (exB);
+    assign em_valid = rst ? 0 : (memBusy ? em_valid : (exBusy ? 0 : de_valid));
+    assign em_pc = holdD ? em_pc : (de_pc);
+    assign em_rd = holdD ? em_rd : (de_rd);
+    assign em_we = holdD ? em_we : (de_we);
+    assign em_isLoad = holdD ? em_isLoad : (de_isLoad);
+    assign em_isStore = holdD ? em_isStore : (de_isStore);
+    assign em_isCas = holdD ? em_isCas : (de_isCas);
+    assign em_c = holdD ? em_c : (de_c);
+    assign em_isLink = holdD ? em_isLink : (de_isJal | de_isJalr);
+    assign em_aluY = holdD ? em_aluY : (exY);
+    assign em_link = holdD ? em_link : (exLink);
+    assign em_sdata = holdD ? em_sdata : (exB);
 
     assign mw_valid = rst ? 0 : (memBusy ? 0 : em_valid);
     assign mw_pc = em_pc;

@@ -73,8 +73,8 @@ past the last instruction drains the pipeline, and the two memories are compared
 
 | | |
 |---|---|
-| the retirement sequence matches `RiscvModel` | `report riscvPipelined`, seven programs |
-| the lowered netlist retires identically | `report pipeNet`, the same seven |
+| the retirement sequence matches `RiscvModel` | `report riscvPipelined`, every shared program |
+| the lowered netlist retires identically | `report pipeNet`, the same list |
 
 A direct comparison between the two cores looks like the obvious third check and **is vacuous**,
 which is worth recording rather than discovering twice. `checkOne` compares the program counter
@@ -108,7 +108,7 @@ the mesh's first switch closed exactly such a loop while simulating correctly on
 #guard riscvPipelined.settleOrder.unresolved = []
 #guard riscvPipelined.arrays = [(`x, [32], 64)]
 #guard riscvPipelined.mems = []
-#guard ((riscvPipelined.body.filter (!Process.isSequential ·)).flatMap Process.body).length = 100
+#guard ((riscvPipelined.body.filter (!Process.isSequential ·)).flatMap Process.body).length = 123
 
 -- The lowered pair, pinned for the mesh's reason: the numbers may move, but not silently.
 --
@@ -122,8 +122,13 @@ the mesh's first switch closed exactly such a loop while simulating correctly on
 -- instruction hold buffer's valid bit, `mw_isLoad`, and the multiplexers selecting between the
 -- buffer and the port and between `mw_val` and `drdata`. A memory latency is almost free in the
 -- core and expensive in the schedule, which is the usual shape and the reason to pipeline.
+--
+-- The divider is 12 registers and 92 operations of that, 77 to 89 and 1003 to 1095: eleven
+-- registers in `riscvDiv` itself -- pinned separately in `CircuitHdlTest/Riscv/Div.lean` --
+-- and `de_isDiv` to carry the opcode into EX. A sixty-six-cycle operation costs about as much
+-- area as the whole five-stage control path, which is the trade a divider is.
 #guard ((VeirBridge.of riscvPipelined).map (fun b => (b.info.regs.size, b.info.ops.size)))
-         = some (77, 1003)
+         = some (89, 1095)
 
 -- The hazard unit stands alone as well, which is what lets `CircuitHdlTest/Riscv/Hazard.lean`
 -- check the policy without a datapath around it.
@@ -340,7 +345,7 @@ casslot: ok
 
 /-! ### The lowered netlist against the model
 
-The same seven programs under `Veir.Netlist`. This is the layer that says anything about what
+The same programs under `Veir.Netlist`. This is the layer that says anything about what
 would be built: the result above is a result about an evaluator, and a lowering that emitted the
 wrong operation would leave it green. The forwarding multiplexers are the new hardware here, and
 they are the part a wrong lowering would most plausibly get right in the evaluator and wrong in
@@ -365,6 +370,82 @@ casslot: ok
 #guard_msgs in
 #eval IO.println (report pipeNet)
 
+/-! ### The M extension, which runs from a list of its own
+
+`pDiv` and `pDivCas` are deliberately absent from `programs`, because that list is run by all
+three cores and **only this one implements the division instructions**. The single-cycle core
+and the three-issue core would be handed a word neither decodes while `RiscvModel` now says
+what it means, so both would disagree with the model about an instruction that is not a bug in
+either. `CircuitHdlTest/Riscv/Programs.lean` says the same at the definitions.
+
+What these two programs establish is the *integration*, and not the arithmetic:
+`CircuitHdlTest/Riscv/Div.lean` sweeps 212 divisions against `Veir.Data.RISCV` for less than
+the cost of one program here. What a program adds is the opcode reaching the right unit, the
+stall holding the right stages, the answer reaching the register file through the forwarding
+network, and the handshake surviving the two arrangements the divider's header calls out --
+one division immediately after another, and a division in EX while an atomic holds MEM.
+
+**The netlist runs `pDiv` alone**, at about 26 ms a tick and 210 of them. It is the one with
+real quotients: `pDivCas` divides by zero twice, so its output multiplexer answers before the
+subtractor's result is read and the 65-bit datapath would be exercised without being checked.
+What `pDivCas` adds over it is a stall interaction, which is the same in both semantics. -/
+
+private def divRuns : List (String × List (BitVec 32) × Nat × Nat) :=
+  [ ("div", pDiv, 7, 210), ("divcas", pDivCas, 8, 150) ]
+
+private def divReport (s : Sim) (which : List (String × List (BitVec 32) × Nat × Nat)) :
+    String :=
+  String.intercalate "\n" (which.map fun (name, prog, instrs, ticks) =>
+    checkOne s name prog instrs ticks)
+
+/--
+info: div: ok
+divcas: ok
+-/
+#guard_msgs in
+#eval IO.println (divReport riscvPipelined divRuns)
+
+/--
+info: div: ok
+-/
+#guard_msgs in
+#eval IO.println (divReport pipeNet (divRuns.take 1))
+
+/-! ### What a division costs, which is sixty-six cycles
+
+The figure the timing model has to reproduce. A division occupies EX for one cycle like any
+instruction and sixty-five more while the divider iterates, so sixty-six separate consecutive
+retirements -- read off the trace rather than asserted.
+
+Two of the four gaps below are not sixty-six, and both are the point:
+
+- `div` retires its third instruction at 71 and its fourth at 137, which is 66 -- a division
+  immediately behind a division pays the full latency, because the unit is not pipelined and
+  `req` never falls between the two. The instruction *after* a division retires one tick
+  later, at 138, so a consumer of a quotient is served by ordinary forwarding and waits for
+  nothing extra;
+- `divcas` retires its atomic at 12 and its first division at 77, which is **65**. The
+  division entered EX on the tick the atomic entered MEM and the divider ran through the
+  atomic's busy cycle, so one of the sixty-six is paid by both at once. `exBusy` bubbles
+  EX/MEM, so the atomic leaves a tick later and the two never contend again -- which is why a
+  one-cycle `done` pulse is a *clean* mutation of the divider rather than a broken one. The
+  design's header says what `take` buys instead. -/
+
+private def divTiming : String :=
+  String.intercalate "\n" (divRuns.map fun (name, prog, instrs, ticks) =>
+    match retireTraceAt riscvPipelined prog ticks with
+    | none => s!"{name}: failed"
+    | some (got, _) =>
+        let ts := (got.take instrs).map (·.1)
+        s!"{name}: retires at {ts}")
+
+/--
+info: div: retires at [4, 5, 71, 137, 138, 139, 205]
+divcas: retires at [4, 5, 6, 7, 8, 12, 77, 143]
+-/
+#guard_msgs in
+#eval IO.println divTiming
+
 /-! ### What the memory latency costs, which is nothing
 
 Retirements and the ticks they took, per program. A correctness report says the machine is
@@ -386,7 +467,7 @@ explanations:
 
 **The design is not indifferent to the protocol**, which was checked rather than assumed:
 answering `instr` for the address being presented in the current tick rather than the previous
-one falsifies all seven programs at retire 0.
+one falsifies every program at retire 0.
 -/
 
 private def timing : String :=
@@ -418,7 +499,7 @@ casslot: 15 instrs in 20 ticks (trace 43)
 
 /-! ### Negative controls
 
-Each `PipeBug` setting instantiated into the *same* datapath, run over the same seven programs.
+Each `PipeBug` setting instantiated into the *same* datapath, run over the same programs.
 `pipeBent_ok_is_pipelined` in `CircuitHdlTest/Riscv/Hazard.lean` is what makes each of these a
 one-site change against the design rather than a separate transcription of a core.
 

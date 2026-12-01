@@ -321,7 +321,7 @@ private def blurReport : String :=
     , line "area"
         ((VeirBridge.of riscvPipelined).map (fun b => (b.info.regs.size, b.info.ops.size)),
          (VeirBridge.of (blur 5 4 8)).map (fun b => (b.info.regs.size, b.info.ops.size)))
-        (some (77, 1003), some (14, 220)) ]
+        (some (89, 1095), some (14, 220)) ]
 
 /--
 info: program: ok
