@@ -1821,6 +1821,20 @@ registers**. Note that `Module.regs` is the whole declaration table and counts t
 The sign fixup, the zero-divisor answers and the sequencer that runs the loop sixty-four times
 are each a wrapper around the recurrence and none of them is proved.
 
+**The cheap half of the machinery for closing the gap is in place and unused**, as
+`riscvSteps` is for the single-cycle core: `divSteps` and `divEdge` are derived from the design
+and a `#guard` pins the first against `settleOrder.steps`, checked to fire by writing `ge`
+before the `t` it reads. A tick is `settle`, edge, `settle`, so the divider needs both lists
+where the ALU needed one -- **nothing in the package reduces a clocked edge symbolically**, and
+that is the first thing to write.
+
+**The two layers are coupled, and that is the finding to have before attempting it.** The
+design computes `t` from `rem[63:0]`, dropping the sixty-fifth bit, where `DivModel.step` has
+an unbounded `2 * rem`. The two agree exactly when `rem < 2 ^ 64`, which holds because
+`rem < d` -- the loop invariant itself. So one tick equals one `DivModel.step` only on
+*reachable* states, the step equality is not a standalone lemma, and the work is one induction
+carrying the invariant rather than two results composed.
+
 #### Zicond, which shares the opcode and could not share the ALU
 
 `czero.eqz` writes zero when its second operand is zero and copies its first otherwise;

@@ -87,6 +87,38 @@ over the step case a different proposition here than for a core. -/
 #guard riscvDiv.settleOrder.unresolved = []
 #guard ((riscvDiv.body.filter (!Process.isSequential ·)).flatMap Process.body).length = 13
 
+/-! ### The cheap half of the machinery for closing the gap
+
+The statement lists a symbolic proof would reduce through, derived from the design rather than
+transcribed, with the `#guard` that fires if the design's source order stops being its
+dependency order. This is `aluSteps` in `CircuitHdlTest/Riscv/Alu.lean` and `riscvSteps` in
+`CircuitHdlTest/Riscv.lean`; as there, **nothing uses these yet**.
+
+A tick is `settle`, then the edge, then `settle`, so a divider needs both lists where the ALU
+needed one -- there is no machinery anywhere in the package for reducing a clocked edge
+symbolically, and that is the first thing closing the gap would have to write.
+
+**The two layers are coupled, which is the finding worth having before attempting it.** The
+design computes `t` from `rem[63:0]`, dropping the sixty-fifth bit, where `DivModel.step` has
+an unbounded `2 * rem`. Those agree exactly when `rem < 2 ^ 64`, which holds because
+`rem < d` -- the loop invariant. So one tick equals one `DivModel.step` only on *reachable*
+states, and the step equality cannot be stated as a standalone lemma: the induction has to
+carry the invariant alongside it. That is ordinary for hardware, and it means the work is one
+induction rather than two results composed. -/
+
+def divSteps : List Stmt :=
+  ((riscvDiv.body.filter (!Process.isSequential ·)).map Process.body).flatten
+
+def divEdge : List Stmt :=
+  ((riscvDiv.body.filter Process.isSequential).map Process.body).flatten
+
+-- The sort leaves the divider's source order alone, as it does the ALU's, so a proof may
+-- reduce `Stmt.execBlockingList` over `divSteps` rather than through `Module.settle` -- which
+-- is stuck in the kernel on the `Std.HashMap` in `SettleOrder.of`.
+#guard toString (repr riscvDiv.settleOrder.steps) = toString (repr divSteps)
+#guard divSteps.length = 13
+#guard divEdge.length = 11
+
 /-! ### The model against the design -/
 
 private def report : String :=
