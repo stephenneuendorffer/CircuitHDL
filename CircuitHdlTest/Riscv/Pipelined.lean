@@ -140,8 +140,11 @@ private structure Retire where
 a mismatch. Ticks on which nothing retires contribute nothing to the list, so its length is the
 number of instructions the design believes it executed -- which is itself a thing worth
 comparing, and a pipeline that retired a flushed instruction would be caught by the count before
-any value was examined. -/
-private def retireTraceAt (s : Sim) (prog : List (BitVec 32)) (n : Nat) (stale : Nat := 0) :
+any value was examined.
+
+Public for `CircuitHdlTest/Riscv/PipeTiming.lean`, which compares the tick each instruction
+retired on against what the timing model predicts. -/
+def retireTraceAt (s : Sim) (prog : List (BitVec 32)) (n : Nat) (stale : Nat := 0) :
     Option (List (Nat × Retire) × List Nat) :=
   go s.init [List.replicate dmemWords 0] 0 0 0 n
 where

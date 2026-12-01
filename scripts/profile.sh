@@ -51,7 +51,13 @@ mkdir -p "$out"
 # produced a `#guard_msgs` FAILED on a module `lake test` passes: the olean knew about two new
 # programs and the shared object did not. The failure is loud, but the opposite -- a stale
 # object agreeing with a stale expectation -- would not be.
-lake build CircuitHdl:shared CircuitHdlTest:shared >/dev/null
+# Best effort, deliberately: the `:shared` facet covers *every* module in the library glob,
+# including ones the umbrella does not import, so an unrelated file someone is midway through
+# editing would otherwise stop this script dead. A stale object is a wrong measurement and a
+# warning is the right weight for it; dying is not.
+if ! lake build CircuitHdl:shared CircuitHdlTest:shared >/dev/null 2>&1; then
+  echo "warning: could not refresh the shared objects; timings may run stale compiled code" >&2
+fi
 
 LEAN_PATH="$(lake env printenv LEAN_PATH)"
 export LEAN_PATH

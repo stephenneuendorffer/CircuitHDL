@@ -1,0 +1,210 @@
+-- This file is licensed under the Apache License v2.0 with LLVM Exceptions.
+-- See https://llvm.org/LICENSE.txt for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
+
+import CircuitHdl.Core
+
+/-!
+What a program costs on the five-stage core, without running the five-stage core.
+
+Asking the question by simulation means `retireTrace` driving `Module.sim` tick by tick, three
+settles a tick over a hundred combinational statements. That is the right way to get an answer
+you can trust and the wrong way to get one you want often. This file answers the same question
+by running the pipeline's *control* and nothing else: no data values, no register file, no
+arithmetic, a few list operations a cycle.
+
+### Why it is a state machine and not a table of penalties
+
+The obvious shape is a per-opcode constant -- a load-use pair costs one, a taken branch two, an
+atomic three -- summed over the program. Measured against the design, that shape is wrong, and
+the program that shows it is `pCasAlias`: three atomics costing **seven** cycles rather than
+nine. The comparand interlock waits only while something in flight writes the atomic's `rd`, so
+one of the three (`amocas x0`) never waits at all and the others wait by distance. A penalty
+that depends on what is in flight is not a property of an instruction, and no table has
+anywhere to put it.
+
+So the model holds what the pipeline holds -- four slots and the atomic's phase bit -- and
+computes `stall`, `memBusy` and `taken` from them exactly as `riscvHazard` and the datapath do.
+It is a cycle-accurate model of the control path with the datapath deleted.
+
+### What it is a model *of*
+
+**This is a model of the pipeline, not the pipeline**, in the register
+`CircuitHdl/SelectChain.lean` uses for the same gap. Nothing here is derived from
+`CircuitHdl/Examples/Riscv/Pipelined.lean` mechanically; the two are written to agree and will
+drift if someone changes one. `CircuitHdlTest/Riscv/PipeTiming.lean` is what notices, comparing
+the predicted retirement tick of every instruction against the measured one rather than
+comparing totals -- an error that gives one instruction a cycle too many and the next a cycle
+too few cancels in a sum and does not cancel in a vector.
+
+### What it is driven by
+
+The **dynamic** instruction stream: each entry is an instruction word together with whether its
+branch was taken. Branch outcomes depend on data, and a model that has deleted the datapath
+cannot know them -- so they are an input, supplied by iterating `RiscvModel`, which costs no
+settles. A trace-driven timing model is the usual arrangement and it keeps this one honest
+about what it does not compute.
+
+One consequence worth stating: the stream contains no wrong-path instructions, so a flush does
+not skip entries. It costs cycles by leaving fetch slots empty, which is what the two bubbles
+after a taken branch are.
+-/
+
+namespace CircuitHdl
+
+/-- Everything the control path reads from an instruction, and nothing else.
+
+`rs1` and `rs2` are the raw instruction fields rather than the registers an instruction
+*architecturally* reads. That is deliberate and matches the design: `riscvHazard` compares
+`id_rs1` and `id_rs2` whatever the opcode, so a `lui` whose `rs1` field happens to name a
+register a load is about to write provokes a real stall in real hardware. A model that zeroed
+the fields by opcode would be tidier and would predict the wrong number. -/
+structure TimedInstr where
+  rd : Nat
+  rs1 : Nat
+  rs2 : Nat
+  we : Bool
+  isLoad : Bool
+  isCas : Bool
+  taken : Bool
+  deriving Repr, DecidableEq
+
+namespace TimedInstr
+
+/-- Decode the fields the control path needs. `taken` comes from outside, since nothing here
+computes a branch condition. -/
+def of (w : BitVec 32) (taken : Bool) : TimedInstr :=
+  let opcode := (w.extractLsb 6 0).toNat
+  let f3 := (w.extractLsb 14 12).toNat
+  let funct5 := (w.extractLsb 31 27).toNat
+  let isLoad := opcode == 0x03
+  let isCas := opcode == 0x2F && f3 == 3 && funct5 == 5
+  { rd := (w.extractLsb 11 7).toNat
+    rs1 := (w.extractLsb 19 15).toNat
+    rs2 := (w.extractLsb 24 20).toNat
+    we := opcode == 0x33 || opcode == 0x13 || opcode == 0x37 || opcode == 0x17
+          || opcode == 0x6F || opcode == 0x67 || isLoad || isCas
+    isLoad := isLoad
+    isCas := isCas
+    taken := taken }
+
+/-- Whether this stage can be the thing an interlock waits for: a live instruction writing a
+register other than `x0`. The design spells it `emLive`/`mwLive`. -/
+def live (s : Option TimedInstr) : Bool :=
+  match s with
+  | none => false
+  | some i => i.we && i.rd != 0
+
+end TimedInstr
+
+/-- The pipeline's control state: which instruction occupies each stage, and which half of a
+two-cycle atomic the MEM stage is in.
+
+A slot carries the instruction's index in the dynamic stream alongside its fields, so a
+retirement can be attributed. `fd` is IF/ID and therefore the instruction *in ID*, which is what
+`riscvHazard` calls `id_`; `de` is ID/EX and so the instruction in EX. Reading a prefix as the
+stage a signal describes rather than the register it sits in is the way to misread all of this,
+and the design's own header says the same. -/
+structure PipeTiming where
+  fd : Option (Nat × TimedInstr) := none
+  de : Option (Nat × TimedInstr) := none
+  em : Option (Nat × TimedInstr) := none
+  mw : Option (Nat × TimedInstr) := none
+  casPhase : Bool := false
+  deriving Repr, DecidableEq
+
+namespace PipeTiming
+
+private def instr (s : Option (Nat × TimedInstr)) : Option TimedInstr := s.map Prod.snd
+
+/-- A load in EX whose destination a source of the instruction in ID reads. -/
+def loadUse (st : PipeTiming) : Bool :=
+  match instr st.de, instr st.fd with
+  | some d, some f => d.isLoad && d.rd != 0 && (d.rd == f.rs1 || d.rd == f.rs2)
+  | _, _ => false
+
+/-- An atomic in ID waiting for anything in flight to stop writing its `rd`. MEM/WB counts,
+because the design has no `bypC`. -/
+def casWait (st : PipeTiming) : Bool :=
+  match instr st.fd with
+  | none => false
+  | some f =>
+      f.isCas && f.rd != 0
+        && ( (TimedInstr.live (instr st.de) && ((instr st.de).elim 0 (·.rd)) == f.rd)
+           || (TimedInstr.live (instr st.em) && ((instr st.em).elim 0 (·.rd)) == f.rd)
+           || (TimedInstr.live (instr st.mw) && ((instr st.mw).elim 0 (·.rd)) == f.rd) )
+
+/-- The first of an atomic's two cycles in MEM, during which nothing behind it moves. -/
+def memBusy (st : PipeTiming) : Bool :=
+  match instr st.em with
+  | some e => e.isCas && !st.casPhase
+  | none => false
+
+/-- A branch or jump resolving in EX, which kills the two instructions behind it. -/
+def taken (st : PipeTiming) : Bool := (instr st.de).elim false (·.taken)
+
+/-- One cycle. Returns the instruction retiring on this cycle, the next state, and whether the
+front end consumed an instruction from the stream.
+
+The three cases are the design's three, and they differ in which stages move:
+
+- **`memBusy`** -- the atomic's first MEM cycle. Nothing advances and MEM/WB takes a bubble, so
+  nothing retires.
+- **`stall`** -- load-use or a waiting comparand. The front end holds, ID/EX takes a bubble, and
+  EX/MEM and MEM/WB advance normally. This is a *different shape* from the one above and the
+  two are deliberately not merged.
+- otherwise everything advances, with `taken` emptying the two slots behind the branch. -/
+def step (st : PipeTiming) (next : Option (Nat × TimedInstr)) :
+    Option (Nat × TimedInstr) × PipeTiming × Bool :=
+  let retiring := st.mw
+  if st.memBusy then
+    -- The instruction already in MEM/WB still retires on this tick: the design samples
+    -- `mw_valid` *before* the edge, and only the edge turns it into a bubble. Returning `none`
+    -- here instead loses one retirement per atomic, which shows up as a short trace rather
+    -- than a wrong tick and so is invisible to a comparison of cycle totals.
+    (retiring, { st with mw := none, casPhase := true }, false)
+  else if st.loadUse || st.casWait then
+    (retiring, { st with de := none, em := st.de, mw := st.em, casPhase := false }, false)
+  else
+    -- **Fetch stops behind an unresolved taken branch rather than being flushed after it**, and
+    -- the distinction is forced by what the stream contains. Real hardware fetches two
+    -- wrong-path instructions and kills them; the dynamic stream holds no wrong-path
+    -- instructions at all, so killing the two slots behind a branch would discard two *real*
+    -- ones and lose them from the trace. Declining to fetch while a taken branch is in IF/ID or
+    -- EX costs exactly the same two cycles and keeps every instruction.
+    let blocked := (instr st.fd).elim false (·.taken) || (instr st.de).elim false (·.taken)
+    let fetched := if blocked then none else next
+    (retiring,
+     { fd := fetched
+       de := st.fd
+       em := st.de
+       mw := st.em
+       casPhase := false },
+     fetched.isSome)
+
+/-- Run the stream to completion and return the cycle each instruction retired on, indexed by
+its position in the stream. `fuel` bounds the run; a correct model never needs more than a few
+times the stream's length, and exhausting it means the state machine has a cycle. -/
+def run (stream : List TimedInstr) (fuel : Nat) : List (Nat × Nat) :=
+  go {} (stream.zipIdx) 0 fuel
+where
+  go (st : PipeTiming) (rest : List (TimedInstr × Nat)) (tick : Nat) : Nat → List (Nat × Nat)
+    | 0 => []
+    | f + 1 =>
+      let next := rest.head?.map fun (i, k) => (k, i)
+      let (retiring, st', consumed) := st.step next
+      let rest' := if consumed && !rest.isEmpty then rest.tail else rest
+      let here := match retiring with | some (k, _) => [(k, tick)] | none => []
+      if rest.isEmpty && st'.fd.isNone && st'.de.isNone && st'.em.isNone && st'.mw.isNone then
+        here
+      else here ++ go st' rest' (tick + 1) f
+
+/-- How many cycles the stream takes: one past the tick its last instruction retired on. -/
+def cycles (stream : List TimedInstr) (fuel : Nat) : Nat :=
+  ((run stream fuel).getLast?.map (·.2 + 1)).getD 0
+
+end PipeTiming
+
+end CircuitHdl
