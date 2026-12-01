@@ -2106,9 +2106,92 @@ the right address. `CircuitHdlTest/Riscv/Pipelined.lean` has three phases a tick
 the history. **A claim of the form "none of this depends on an input" expires when an
 instruction is added**, and nothing rechecks it.
 
-#### Five test modules, and why
+#### A timing model, and the one control that needed a program
 
-Two designs and five test modules, which is more than the one-test-module-per-source-module
+`CircuitHdl/Examples/Riscv/SuperscalarTiming.lean` is `PipeTiming`'s arrangement for the wide
+core: the control state, the datapath deleted, driven by the dynamic instruction stream. The
+argument for having one is stronger here than for the five-stage core. A per-opcode penalty
+table describes that core badly and describes this one not at all -- an instruction costs a
+*share* of a cycle, decided by how many of its neighbours issue beside it, and the neighbours
+are decided by a buffer whose occupancy depends on every preceding group's width.
+
+**A redirect returns the window to the stream rather than discarding it.** The stream holds no
+wrong-path instructions, so a flush cannot throw the window away without losing real
+instructions; the words after a taken branch are exactly the ones the design refetches from the
+target. Pushing them back costs the two cycles the design spends refilling. That is the one
+place the model's shape departs from the design's, and the stream forces it.
+
+`TimedInstr` gained `isMem` and `isCtrl`, read by the wide model alone. One decoder serves both
+models rather than two that could disagree.
+
+The conformance check -- the retirement tick of *every* instruction over twelve programs --
+passed on the first run, buffer and all.
+
+**There is a second comparison, and it is the one worth having.** An abstraction function maps
+the design's registers to the model's state, and the two are compared *every tick* rather than
+at retirements. The design makes that cheap by accident: every stage already carries the
+program counter of each slot -- `fb_pc`, `de_pc`, `em_pc`, `mw_pc` -- because the retirement
+comparison needs `mw_pc` and the datapath needs the rest for `auipc` and branch targets. So
+the abstraction reads registers the design has anyway, with no debug port.
+
+**The buffer is compared by occupancy and not by contents**, and the first version compared
+contents. Expanding `fb_pc` and `fb_n` into consecutive addresses agreed on every tick of
+every program *without* a taken branch -- nine of the twelve -- and disagreed on all three
+with one. It has to: the design fetches down the fall-through path and discards what the
+branch invalidates, and the dynamic stream has no wrong-path instructions to discard. `pJump`
+is the clearest case, the design holding the words at 4 and 8 that the `jal` at 0 is about to
+kill where the model holds the instructions at 8 and 12 that execute. What survives is `fb_n`,
+which is the half the timing depends on: `avail`, `keep` and `req` are computed from the count
+alone.
+
+**Neither comparison subsumes the other, and each has exactly one mutation the other misses.**
+That is the result to carry away from this file:
+
+| | caught by the state | caught by the ticks |
+|---|---|---|
+| `freezeFetch` -- the front end stopped while MEM is busy | `cas casalias casslot` | **CLEAN** |
+| `dropOnBusy` -- a retirement suppressed on a busy cycle | **CLEAN** | `casalias casslot` |
+
+`freezeFetch` disturbs the buffer for several cycles and the buffer recovers before anything
+retires later for it: a timing model can be wrong about the machine and right about every
+answer. `dropOnBusy` is the sharper half -- it leaves `mw` holding exactly what the design's
+MEM/WB register holds, and what is wrong is the **output** rather than the transition. A state
+machine needs its transition function and its output function compared separately, and a check
+of one is not a check of the other.
+
+Two more results:
+
+- **`noBypass` falsifies every program under both comparisons, `arith` included.** Reading the
+  buffer alone costs a cycle at every refill rather than only at a redirect: issuing three a
+  cycle holds the buffer empty, so the window *is* the arriving answer.
+- **`wideWindow` -- omitting the three-slot cap -- perturbs nine programs' states and one
+  program's ticks.** Measured over the eleven shared programs, the largest leading run is 3
+  and the largest window 6, so the cap never binds; `pWideWindow` is the arrangement where it
+  does. Its first draft broke its own groups, because `rs2` is the raw instruction field
+  whatever the opcode -- in the model and the design alike -- so `addi x4, x0, 3` reads a
+  false dependency on whoever writes `x3`. Every immediate in that program is zero.
+
+None of this is a proof. It is a bounded check made sharper, and the wall described under
+"What stands between the core and a symbolic step theorem" is where a proof still stops.
+
+Serially on an idle core, two clean readings agreeing to 2%: **78.0 s** and **79.4 s** for
+`CircuitHdlTest/Riscv/SuperscalarTiming.lean`, and 8.2 s for the model, against the 12.2 s
+import floor the blur section records. The state comparison is what the second half of that
+costs -- the module read 64.2 s with the retirement ticks alone.
+
+Two things about arriving at those numbers are worth more than the numbers. A first reading of
+**15.1 s** came with `could not refresh the shared objects; timings may run stale compiled
+code` and was measuring an older build -- the warning this file's `:shared` note describes,
+earning its keep the first time it fired. And deriving the retirement ticks from the state
+trace rather than from a second pass over the design saved far less than the arithmetic
+predicted, which suggests a top-level `def` of a non-function type is already shared across
+`#eval` commands in a precompiled module. That is an observation from one comparison rather
+than a measured law, and the note above about a `def` not being cached across commands was
+made with `#guard`.
+
+#### Six test modules, and why
+
+Three designs and six test modules, which is more than the one-test-module-per-source-module
 rule allows and for `CircuitHdlTest/Fifo/ShiftDesigns.lean`'s reason: two modules build
 concurrently only if neither imports the other, so anything two results share has to come out
 into a module that runs nothing.
@@ -2120,11 +2203,12 @@ into a module that runs nothing.
 | `Riscv/Superscalar.lean` | eleven programs on the evaluator, the IPC line, the controls |
 | `Riscv/SuperscalarNetlist.lean` | the same eleven under `Veir.Netlist` |
 | `Riscv/MemoryOrderSuperscalar.lean` | the 256- and 64-member memory families |
+| `Riscv/SuperscalarTiming.lean` | the timing model against the design, and eleven controls |
 
 Serially under `taskset -c 12`: `Issue.lean` 70.9 s, `Superscalar.lean` 68.2 s,
-`MemoryOrderSuperscalar.lean` 61.8 s, `SuperscalarNetlist.lean` 16.7 s,
-`SuperscalarDrive.lean` 10.1 s, and the two designs 11.3 s and 8.5 s. All inside the
-per-module budget. The netlist half is cheap enough to have stayed with the evaluator half;
+`SuperscalarTiming.lean` 78.0 s, `MemoryOrderSuperscalar.lean` 61.8 s,
+`SuperscalarNetlist.lean` 16.7 s, `SuperscalarDrive.lean` 10.1 s, and the three designs
+11.3 s, 8.5 s and 8.2 s. All inside the per-module budget. The netlist half is cheap enough to have stayed with the evaluator half;
 it is separate so that the memory families can import the driver without waiting for either.
 
 ### Reaching past veir to the Sail model

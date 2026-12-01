@@ -69,6 +69,13 @@ structure TimedInstr where
   isLoad : Bool
   isCas : Bool
   taken : Bool
+  /-- Anything reaching the data port, which is what bounds a group to one of them in
+  `CircuitHdl/Examples/Riscv/SuperscalarTiming.lean`. The five-stage control path has one MEM
+  stage and reads this field nowhere. -/
+  isMem : Bool
+  /-- Anything redirecting the front end, jumps included. Read by the wide model alone, for the
+  rule putting a control transfer last in its group. -/
+  isCtrl : Bool
   deriving Repr, DecidableEq
 
 namespace TimedInstr
@@ -81,6 +88,7 @@ def of (w : BitVec 32) (taken : Bool) : TimedInstr :=
   let funct5 := (w.extractLsb 31 27).toNat
   let isLoad := opcode == 0x03
   let isCas := opcode == 0x2F && f3 == 3 && funct5 == 5
+  let isStore := opcode == 0x23
   { rd := (w.extractLsb 11 7).toNat
     rs1 := (w.extractLsb 19 15).toNat
     rs2 := (w.extractLsb 24 20).toNat
@@ -88,7 +96,9 @@ def of (w : BitVec 32) (taken : Bool) : TimedInstr :=
           || opcode == 0x6F || opcode == 0x67 || isLoad || isCas
     isLoad := isLoad
     isCas := isCas
-    taken := taken }
+    taken := taken
+    isMem := isLoad || isStore || isCas
+    isCtrl := opcode == 0x63 || opcode == 0x6F || opcode == 0x67 }
 
 /-- Whether this stage can be the thing an interlock waits for: a live instruction writing a
 register other than `x0`. The design spells it `emLive`/`mwLive`. -/
