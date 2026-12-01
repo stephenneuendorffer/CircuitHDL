@@ -1728,12 +1728,37 @@ core kept its own seven programs and its missing `amocas.d` went unnoticed -- so
 that a program is shared when every core can run it and not by default.
 
 **A division costs sixty-six cycles, and one measurement is sixty-five.** Read off the
-retirement trace: `pDiv` retires at `[4, 5, 71, 137, 138, 139, 205]`, so a division behind a
-division pays the full sixty-six and the instruction *after* one retires a single tick later --
-a consumer of a quotient is served by ordinary forwarding and waits for nothing extra.
-`pDivCas` retires its atomic at 12 and its first division at 77, which is **65**: the division
+retirement trace: `pDiv` retires at `[4, 5, 6, 72, 138, 139]`, so a division behind a division
+pays the full sixty-six and the instruction *after* one retires a single tick later -- a
+consumer of a quotient is served by ordinary forwarding and waits for nothing extra.
+`pDivCas` retires its atomic at 12 and its division at 77, which is **65**: the division
 entered EX as the atomic entered MEM and ran through the atomic's busy cycle, so one tick is
 paid by both at once.
+
+**Three divisions across the two programs, where five were written first. The cut bought no
+measurable time and is kept for a different reason that measuring it turned up.**
+`CircuitHdlTest/Riscv/Pipelined.lean` drives the specification semantics and the netlist over
+every program, so a division is sixty-six ticks twice over, and cutting two of five looked
+like the obvious economy. Measured serially, the module reads **88.8 s** before the cut and
+**83.0 s and 88.3 s** on two runs after -- the two post-cut readings differ by more than the
+apparent saving, so the cut is inside the noise and the evaluator ticks of the division
+programs are *not* where the module's time goes.
+
+**The baseline that made the cut look necessary was itself stale.** This file carried 21.5 s
+for the module in the cost paragraph below and 62.9 s and 59.9 s in the memory-model section,
+recorded when the driver grew its third settle. The second pair is the one to measure against,
+so the divider and Zicond cost about 25 s rather than about 67.
+
+**What the cut is kept for is the pair of operations it forced a choice about.** Two divisions
+have to drive `sgn` and `remSel` to both values, and the diagonal pair `divu` (`0, 0`) and
+`rem` (`1, 1`) does that -- and leaves a *swap* of the divider's two control bits invisible,
+because swapping fixes both. Measured: with the diagonal pair that mutation is CLEAN; with
+`remu` (`0, 1`) and `div` (`1, 0`) each becomes the other operation and it is caught. Driving
+every bit to every value is weaker than it sounds when the bits are read together.
+
+The general rule the exercise leaves: put an operand corner in the unit file and a *control*
+case in a program, and choose the control cases so that permuting the controls changes the
+answer.
 
 Five mutations, all caught, over 92 corner divisions and 120 pseudo-random ones:
 
@@ -1802,11 +1827,17 @@ pinned 77 and 1003 -- the compare-and-swap work moved them and nothing noticed, 
 same failure the mesh's operation count had. They are attributed to the pin now rather than
 restated.
 
-Measured serially under `taskset -c 12`: 26.3 s for `CircuitHdlTest/Riscv/Hazard.lean`, 21.5 s
-for `CircuitHdlTest/Riscv/Pipelined.lean`, 8.4 s for the design. All inside the per-module
-budget, so the netlist half was not split into a sibling module the way the FIFOs are. Note
-that a serial figure pays a process's whole import cost: the same two modules read 11 s and
-under inside a parallel `lake test`, which is the queueing artifact in the other direction.
+Measured serially under `taskset -c 12`: 26.3 s for `CircuitHdlTest/Riscv/Hazard.lean`, and
+**83.0 s and 88.3 s on two runs** for `CircuitHdlTest/Riscv/Pipelined.lean`, against 8.4 s for
+the design and 20.5 s for `CircuitHdlTest/Riscv/Div.lean`. All inside the per-module budget,
+so the netlist half was not split into a sibling module the way the FIFOs are. Note that a
+serial figure pays a process's whole import cost: these modules read well under that inside a
+parallel `lake test`, which is the queueing artifact in the other direction.
+
+**The figure here read 21.5 s for far longer than it was true**, while the memory-model
+section recorded the same module at 62.9 s and 59.9 s once the driver gained its third settle.
+Two numbers for one module in one file, and the stale one is the one a reader meets first.
+Quote a module's cost in one place; this paragraph is that place.
 
 `CircuitHdlTest/Riscv/Programs.lean` holds the encoders and the programs, shared by both cores
 so the two results are over one instruction stream rather than two that happen to share names.

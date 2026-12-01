@@ -389,13 +389,18 @@ stall holding the right stages, the answer reaching the register file through th
 network, and the handshake surviving the two arrangements the divider's header calls out --
 one division immediately after another, and a division in EX while an atomic holds MEM.
 
-**The netlist runs `pDiv` alone**, at about 26 ms a tick and 210 of them. It is the one with
-real quotients: `pDivCas` divides by zero twice, so its output multiplexer answers before the
-subtractor's result is read and the 65-bit datapath would be exercised without being checked.
-What `pDivCas` adds over it is a stall interaction, which is the same in both semantics. -/
+**The netlist runs `pDiv` and `pCzero`, and skips the other two.** `pDiv` is the one with
+real quotients, so the 65-bit subtractor is exercised rather than short-circuited by the
+zero-divisor multiplexer; `pCzero` reaches the comparison and multiplexer Zicond adds. What
+`pDivCas` and `pUnimpl` add is a stall interaction and a decode, both the same in either
+semantics and both far cheaper to check on the evaluator.
+
+**The programs carry two divisions between them rather than five**, which `AGENTS.md` records
+as a cost decision: a division is sixty-six ticks on each semantics, and the arithmetic is
+covered 212 ways in `CircuitHdlTest/Riscv/Div.lean` for a fraction of one of them. -/
 
 private def divRuns : List (String × List (BitVec 32) × Nat × Nat) :=
-  [ ("div", pDiv, 7, 210), ("divcas", pDivCas, 8, 150), ("czero", pCzero, 8, 24),
+  [ ("div", pDiv, 6, 145), ("divcas", pDivCas, 7, 85), ("czero", pCzero, 8, 24),
     ("unimpl", pUnimpl, 6, 22) ]
 
 private def divReport (s : Sim) (which : List (String × List (BitVec 32) × Nat × Nat)) :
@@ -427,12 +432,12 @@ retirements -- read off the trace rather than asserted.
 
 Two of the four gaps below are not sixty-six, and both are the point:
 
-- `div` retires its third instruction at 71 and its fourth at 137, which is 66 -- a division
+- `div` retires its fourth instruction at 72 and its fifth at 138, which is 66 -- a division
   immediately behind a division pays the full latency, because the unit is not pipelined and
   `req` never falls between the two. The instruction *after* a division retires one tick
-  later, at 138, so a consumer of a quotient is served by ordinary forwarding and waits for
+  later, at 139, so a consumer of a quotient is served by ordinary forwarding and waits for
   nothing extra;
-- `divcas` retires its atomic at 12 and its first division at 77, which is **65**. The
+- `divcas` retires its atomic at 12 and its division at 77, which is **65**. The
   division entered EX on the tick the atomic entered MEM and the divider ran through the
   atomic's busy cycle, so one of the sixty-six is paid by both at once. `exBusy` bubbles
   EX/MEM, so the atomic leaves a tick later and the two never contend again -- which is why a
@@ -448,8 +453,8 @@ private def divTiming : String :=
         s!"{name}: retires at {ts}")
 
 /--
-info: div: retires at [4, 5, 71, 137, 138, 139, 205]
-divcas: retires at [4, 5, 6, 7, 8, 12, 77, 143]
+info: div: retires at [4, 5, 6, 72, 138, 139]
+divcas: retires at [4, 5, 6, 7, 8, 12, 77]
 -/
 #guard_msgs in
 #eval IO.println divTiming

@@ -255,13 +255,23 @@ answer reaches the register file, and that the handshake survives the two arrang
 divider's header says are difficult. -/
 
 /-- Decode, both signednesses, a division immediately after a division, and an instruction
-reading a division's result out of the forwarding network. -/
+reading a division's result out of the forwarding network.
+
+**Two divisions rather than four**, which is a cost decision and not an accident. Each costs
+sixty-six ticks of the association-list evaluator here and sixty-six more of the netlist, and
+`CircuitHdlTest/Riscv/Div.lean` covers the arithmetic over 212 divisions for a fraction of
+one. What a program has to reach is the pair of control bits, and **the two chosen sit off the
+diagonal deliberately**: `remu` is `sgn = 0, remSel = 1` and `div` is `sgn = 1, remSel = 0`.
+Driving each bit to both values is not enough on its own -- `divu` and `rem`, the diagonal
+pair, do that too, and were tried. Swapping the divider's two control bits in the instance
+leaves them both unchanged, so that mutation came back CLEAN. Off the diagonal each becomes
+the other operation and the swap is caught. -/
 def pDiv : List (BitVec 32) :=
-  [ addi 1 0 100, addi 2 0 7,
-    divuR 3 1 2,            -- 100 / 7 = 14
-    remuR 4 1 2,            -- back to back: `req` never falls between the two
-    addR 5 3 4,             -- 16, forwarded out of EX/MEM behind a division
-    addi 6 0 (-100), divR 7 6 2 ]   -- -100 / 7 = -14, truncating toward zero
+  [ addi 1 0 100, addi 2 0 7, addi 6 0 (-100),
+    remuR 3 1 2,            -- 100 % 7 = 2; unsigned, remainder
+    divR 4 6 2,             -- -100 / 7 = -14; signed, quotient, and back to back with the
+                            -- division before it, so `req` never falls between the two
+    addR 5 3 4 ]            -- -12, forwarded out of EX/MEM behind a division
 
 /-- Both Zicond operations against both outcomes of their condition, and an instruction
 reading a conditional zero out of the forwarding network.
@@ -301,13 +311,16 @@ def pUnimpl : List (BitVec 32) :=
 The overlap is cheap rather than dangerous, and measuring it is what corrected the divider's
 header: a division entering EX as an atomic enters MEM runs through the atomic's busy cycle, so
 it costs the pipeline sixty-five ticks where an isolated one costs sixty-six. `exBusy` bubbles
-EX/MEM, so the atomic is gone a tick later and the two never contend again. -/
+EX/MEM, so the atomic is gone a tick later and the two never contend again.
+
+One division rather than two. The second was a remainder by zero, which
+`CircuitHdlTest/Riscv/Div.lean` already covers at both signednesses, and sixty-six ticks of
+two semantics is a high price for a second copy. -/
 def pDivCas : List (BitVec 32) :=
   [ addi 1 0 0x40, addi 2 0 55, sd 1 2 0,
     addi 3 0 55, addi 4 0 99,
     amocas 3 4 1,           -- two cycles in MEM
-    divuR 5 2 0,            -- enters EX as the atomic enters MEM; divisor x0 is zero
-    remuR 6 2 0 ]           -- remainder by zero is the dividend
+    divuR 5 2 0 ]           -- enters EX as the atomic enters MEM; divisor x0 is zero
 
 /-- Each program with a name and a tick count that carries it past its last instruction. -/
 def programs : List (String × List (BitVec 32) × Nat) :=
