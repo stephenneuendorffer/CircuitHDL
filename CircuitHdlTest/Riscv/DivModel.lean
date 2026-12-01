@@ -4,8 +4,9 @@
 --
 -- (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
 
-import CircuitHdl
-import Veir
+import CircuitHdl.Plan
+import CircuitHdl.Examples.Riscv.Div
+import CircuitHdl.Examples.Riscv.DivModel
 
 /-!
 That the recurrence `CircuitHdl/Examples/Riscv/DivModel.lean` proves things about is the one
@@ -414,7 +415,31 @@ recurrence out first leaves the `State` reasoning at one tick, where it is alrea
 
 So what separates this from `riscvDiv` itself is now **one named lemma**: that a state
 satisfying `DivOn` still satisfies it after a tick, with the registers advanced by `hwStep`.
-Everything either side of that is proved. -/
+Everything either side of that is proved.
+
+### What that lemma costs, measured rather than guessed
+
+Three attempts, and the useful one was the diagnostic rather than any of them.
+
+A tick reduced as `settle`, edge, `settle` exceeds **4,000,000 heartbeats**. A settle writes
+only wires, so `DivOn` -- which wants *values* for registers and only *widths* for wires --
+already holds of the post-**edge** state, and the trailing settle of one tick is the leading
+settle of the next. Taking the step as `edge` after `settle` is an equality rather than a
+weakening, and it clears that wall: with the thirty-one `DivOn` fields stubbed out, the
+reduction completes in **32 s with no errors**, so it is both affordable and right.
+
+**The fields are the whole cost**, and the reason is specific. `Stmt.execNonBlockingList`
+builds `pending` as a chain of `set`s on `[]`, and `State.apply` folds over `pending` *as a
+list* -- so the fold has nothing to walk until `setCell` reduces the chain to literal cons
+cells, and until it does, `get?` on the post-tick state cannot reduce at all. Letting
+`State.setCell` into the simp set does not rescue it either: 3 m 49 s and the same
+4,000,000 heartbeats.
+
+What it wants is an API rather than a bigger budget -- `get?_apply_self` and `get?_apply_ne`
+beside the existing `get?_set_self` and `get?_set_ne`, proved once about reading through an
+`apply`, so that each of the thirty-one fields is one rewrite instead of a reduction. That is
+the next step, and it belongs in `CircuitHdl/Semantics.lean` with the other two rather than
+here. -/
 
 /-- One tick of the design's datapath, on the register pair alone. -/
 def hwStep (dvsrv : BitVec 65) (p : BitVec 64 × BitVec 65) : BitVec 64 × BitVec 65 :=

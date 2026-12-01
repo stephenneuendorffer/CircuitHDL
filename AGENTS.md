@@ -1882,11 +1882,33 @@ Four things are worth carrying forward from building it:
   `State` through would need `DivOn` preserved at every step.
 - **`norm_num` is Mathlib.** `2 ^ 64 = 2 * 2 ^ 63` goes through `omega`.
 
-What separates `hw_divides` from `riscvDiv` itself is now **one lemma**: that a state
-satisfying `DivOn` still satisfies it after a tick, with the registers advanced by `hwStep`.
-A first attempt at it timed out at **4,000,000 heartbeats** reducing settle-edge-settle, and
-the saving available is structural -- a settle writes only wires, so `DivOn` holds of the
-post-*edge* state and the step can be `edge ∘ settle` rather than `settle ∘ edge ∘ settle`.
+What separates `hw_divides` from `riscvDiv` itself is **one lemma**: that a state satisfying
+`DivOn` still satisfies it after a tick, with the registers advanced by `hwStep`. It is not
+proved, three attempts cost about half an hour of elaboration between them, and what came out
+of them is worth more than another attempt would be.
+
+**Reducing a tick as settle-edge-settle exceeds 4,000,000 heartbeats.** A settle writes only
+wires, and `DivOn` wants *values* for registers but only *widths* for wires, so it already
+holds of the post-**edge** state and the trailing settle of one tick is the leading settle of
+the next. Taking the step as `edge` after `settle` is an equality rather than a weakening and
+it clears that wall: with the thirty-one `DivOn` fields stubbed out, the reduction completes in
+**32 s with no errors**.
+
+**So the fields are the entire cost, and the cause is `State.apply`.**
+`Stmt.execNonBlockingList` builds `pending` as a chain of `set`s on `[]`, and `apply` folds
+over `pending` *as a list* -- the fold has nothing to walk until `setCell` reduces that chain
+to cons cells, and until then `get?` on the post-tick state does not reduce at all. Admitting
+`State.setCell` to the simp set does not rescue it: 3 m 49 s, same 4,000,000 heartbeats.
+
+The next step is an API rather than a bigger budget: `get?_apply_self` and `get?_apply_ne`
+beside the existing `get?_set_self` and `get?_set_ne`, so each field is one rewrite instead of
+a reduction. They belong in `CircuitHdl/Semantics.lean` with the other two.
+
+**Two process notes, since both cost more than the bug did.** A reduction that has not
+finished in a few minutes where a comparable one took twenty seconds is *stuck*, not slow --
+one of these ran seventeen minutes before being killed, and the cause was a missing simp
+lemma. And `first | rfl | ..` puts the most expensive tactic first: on a goal `rfl` cannot
+close, it fails only after whnf of the whole state. Lead with the targeted tactic.
 
 Measured serially under `taskset -c 12`: 50.9 s for `CircuitHdlTest/Riscv/DivModel.lean` and
 9.2 s for the model. A wall figure taken while another build runs is useless here -- one
