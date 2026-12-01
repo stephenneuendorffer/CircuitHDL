@@ -119,6 +119,158 @@ def divEdge : List Stmt :=
 #guard divSteps.length = 13
 #guard divEdge.length = 11
 
+/-! ### One tick of the design, reduced symbolically
+
+**This is the first clocked edge reduced in the package.** `CircuitHdlTest/Riscv/Alu.lean`
+reduces a combinational settle and stops there, because an ALU has no edge; a divider is
+nothing but one. The two theorems below give `num` and `rem` after `settle` and the edge, in
+terms of their values before, for an *arbitrary* state satisfying `DivOn` -- so they are the
+design's transition function, derived rather than transcribed.
+
+Two things made it work and neither is obvious from the ALU's version. `divSteps` is a
+`List.filter` where `aluSteps` is a plain `map`, so `List.filter_cons`, `List.filter_nil` and
+`Process.isSequential` have to join the first `simp only` or the statement list never becomes
+literal. And the same three have to join the *second* one as well, since the recursion through
+`Stmt.execBlockingList` ends on a `filter` of `[]` that the first pass leaves untouched.
+
+Measured serially under `taskset -c 12`: **47.2 s** for this module and 8.6 s for the model,
+against the ~12.2 s import floor, so the two reductions are about 35 s between them. Inside the
+per-module budget with room, which is the thing a symbolic proof here was never going to have
+on a core.
+
+What remains between these and `DivModel.step` is the bridge from `BitVec` to `Nat` --
+`(num[62:0] ++ ofBool g).toNat = (2 * num.toNat) % 2 ^ 64 + g`, and a subtraction that does not
+wrap because `rem < dvsr`. That last is the coupling this file's header describes: the bridge
+needs the invariant, so it belongs to the induction rather than in front of it. -/
+
+/-- The value a restoring step compares and subtracts: the remainder shifted up, taking the
+dividend's next bit. `riscvDiv` spells it `{rem[63:0], num[63]}`. -/
+def divT (numv : BitVec 64) (remv : BitVec 65) : BitVec 65 :=
+  BitVec.extractLsb 63 0 remv ++ BitVec.extractLsb 63 63 numv
+
+/-- Every signal `riscvDiv`'s combinational block reads, and the width of every wire it writes.
+`AluOn`'s shape: a read gets its value, a written wire gets only its width. -/
+structure DivOn (σ : State) (rstv reqv takev sgnv remSelv : BitVec 1) (av bv : BitVec 64)
+    (numv : BitVec 64) (remv dvsrv : BitVec 65) (cntv : BitVec 7)
+    (busyv donev negQv negRv byZv wantRv : BitVec 1) (dvndv : BitVec 64) : Prop where
+  rst : σ.get? `rst = .ok (Value.mk 1 rstv)
+  req : σ.get? `req = .ok (Value.mk 1 reqv)
+  take : σ.get? `take = .ok (Value.mk 1 takev)
+  sgn : σ.get? `sgn = .ok (Value.mk 1 sgnv)
+  remSel : σ.get? `remSel = .ok (Value.mk 1 remSelv)
+  a : σ.get? `a = .ok (Value.mk 64 av)
+  b : σ.get? `b = .ok (Value.mk 64 bv)
+  num : σ.get? `num = .ok (Value.mk 64 numv)
+  rem : σ.get? `rem = .ok (Value.mk 65 remv)
+  dvsr : σ.get? `dvsr = .ok (Value.mk 65 dvsrv)
+  cnt : σ.get? `cnt = .ok (Value.mk 7 cntv)
+  busy : σ.get? `busy = .ok (Value.mk 1 busyv)
+  doneR : σ.get? `doneR = .ok (Value.mk 1 donev)
+  negQ : σ.get? `negQ = .ok (Value.mk 1 negQv)
+  negR : σ.get? `negR = .ok (Value.mk 1 negRv)
+  byZero : σ.get? `byZero = .ok (Value.mk 1 byZv)
+  wantRem : σ.get? `wantRem = .ok (Value.mk 1 wantRv)
+  dvnd : σ.get? `dvnd = .ok (Value.mk 64 dvndv)
+  hAneg : σ.Holds `aNeg 1
+  hBneg : σ.Holds `bNeg 1
+  hUa : σ.Holds `ua 64
+  hUb : σ.Holds `ub 64
+  hStart : σ.Holds `start 1
+  hLast : σ.Holds `last 1
+  hT : σ.Holds `t 65
+  hGe : σ.Holds `ge 1
+  hQbit : σ.Holds `qbit 1
+  hQuo : σ.Holds `quo 64
+  hRmd : σ.Holds `rmd 64
+  hDone : σ.Holds `done 1
+  hY : σ.Holds `y 64
+
+/-- Settle, then take the edge, then read one register. The two theorems below differ only in
+which register, so the reduction is written once. -/
+private abbrev afterTick (σ : State) (x : Name) : Except EvalError Value :=
+  (Stmt.execBlockingList σ divSteps)
+    >>= (fun s => (Stmt.execNonBlockingList s [] divEdge) >>= (·.get? x))
+
+set_option maxHeartbeats 1000000 in
+/-- `num` after one tick: the dividend's magnitude on a start, otherwise the shift that brings
+in the quotient bit, otherwise held. -/
+theorem div_num_next (σ : State) (rstv reqv takev sgnv remSelv : BitVec 1) (av bv : BitVec 64)
+    (numv : BitVec 64) (remv dvsrv : BitVec 65) (cntv : BitVec 7)
+    (busyv donev negQv negRv byZv wantRv : BitVec 1) (dvndv : BitVec 64)
+    (h : DivOn σ rstv reqv takev sgnv remSelv av bv numv remv dvsrv cntv
+           busyv donev negQv negRv byZv wantRv dvndv) :
+    afterTick σ `num = .ok (Value.mk 64
+      (if reqv &&& busyv.not &&& donev.not = 1#1 then
+         (if sgnv &&& BitVec.extractLsb 63 63 av = 1#1 then 0#64 - av else av)
+       else if busyv = 1#1 then
+         BitVec.extractLsb 62 0 numv ++ BitVec.ofBool (dvsrv.ule (divT numv remv))
+       else numv)) := by
+  obtain ⟨hrst, hreq, htake, hsgn, hremSel, ha, hb, hnum, hrem, hdvsr, hcnt, hbusy, hdone,
+          hnegQ, hnegR, hbyZ, hwantR, hdvnd, g1,g2,g3,g4,g5,g6,g7,g8,g9,g10,g11,g12,g13⟩ := h
+  simp only [afterTick, divSteps, divEdge, riscvDiv, Module.ofItems, Item.processes,
+             Item.processes.flushPending, List.map_cons, List.map_nil, List.flatten_cons,
+             List.flatten_nil, List.nil_append, List.cons_append, List.append_nil,
+             List.isEmpty_cons, Bool.false_eq_true, ite_false,
+             List.filter_cons, List.filter_nil, Process.isSequential,
+             Bool.not_true, Bool.not_false, decide_true, decide_false, ite_true]
+  simp +decide only [Stmt.execBlockingList, Stmt.execBlocking, Stmt.execNonBlockingList,
+             Stmt.execNonBlocking, Expr.eval, Except.bind_ok, Value.atWidth_mk, Value.ite_mk,
+             operands, BinOp.apply, CmpOp.apply, ShiftOp.apply, Value.ofNat,
+             State.get?_set_self, State.get?_set_ne, State.setChecked_of_holds,
+             State.Holds_set_ne, ne_eq, ite_true, Nat.reduceAdd, Nat.reduceSub, Nat.reduceLT,
+             List.filter_nil, List.map_nil, List.flatten_nil, divT,
+             hrst, hreq, htake, hsgn, hremSel, ha, hb, hnum, hrem, hdvsr, hcnt, hbusy, hdone,
+             hnegQ, hnegR, hbyZ, hwantR, hdvnd, g1,g2,g3,g4,g5,g6,g7,g8,g9,g10,g11,g12,g13]
+
+set_option maxHeartbeats 1000000 in
+/-- `rem` after one tick: cleared on a start, otherwise the restoring subtraction, otherwise
+held. This is the half the model's unbounded `2 * rem` has to be reconciled with. -/
+theorem div_rem_next (σ : State) (rstv reqv takev sgnv remSelv : BitVec 1) (av bv : BitVec 64)
+    (numv : BitVec 64) (remv dvsrv : BitVec 65) (cntv : BitVec 7)
+    (busyv donev negQv negRv byZv wantRv : BitVec 1) (dvndv : BitVec 64)
+    (h : DivOn σ rstv reqv takev sgnv remSelv av bv numv remv dvsrv cntv
+           busyv donev negQv negRv byZv wantRv dvndv) :
+    afterTick σ `rem = .ok (Value.mk 65
+      (if reqv &&& busyv.not &&& donev.not = 1#1 then 0#65
+       else if busyv = 1#1 then
+         (if BitVec.ofBool (dvsrv.ule (divT numv remv)) = 1#1
+          then divT numv remv - dvsrv else divT numv remv)
+       else remv)) := by
+  obtain ⟨hrst, hreq, htake, hsgn, hremSel, ha, hb, hnum, hrem, hdvsr, hcnt, hbusy, hdone,
+          hnegQ, hnegR, hbyZ, hwantR, hdvnd, g1,g2,g3,g4,g5,g6,g7,g8,g9,g10,g11,g12,g13⟩ := h
+  simp only [afterTick, divSteps, divEdge, riscvDiv, Module.ofItems, Item.processes,
+             Item.processes.flushPending, List.map_cons, List.map_nil, List.flatten_cons,
+             List.flatten_nil, List.nil_append, List.cons_append, List.append_nil,
+             List.isEmpty_cons, Bool.false_eq_true, ite_false,
+             List.filter_cons, List.filter_nil, Process.isSequential,
+             Bool.not_true, Bool.not_false, decide_true, decide_false, ite_true]
+  simp +decide only [Stmt.execBlockingList, Stmt.execBlocking, Stmt.execNonBlockingList,
+             Stmt.execNonBlocking, Expr.eval, Except.bind_ok, Value.atWidth_mk, Value.ite_mk,
+             operands, BinOp.apply, CmpOp.apply, ShiftOp.apply, Value.ofNat,
+             State.get?_set_self, State.get?_set_ne, State.setChecked_of_holds,
+             State.Holds_set_ne, ne_eq, ite_true, Nat.reduceAdd, Nat.reduceSub, Nat.reduceLT,
+             List.filter_nil, List.map_nil, List.flatten_nil, divT,
+             hrst, hreq, htake, hsgn, hremSel, ha, hb, hnum, hrem, hdvsr, hcnt, hbusy, hdone,
+             hnegQ, hnegR, hbyZ, hwantR, hdvnd, g1,g2,g3,g4,g5,g6,g7,g8,g9,g10,g11,g12,g13]
+  rfl
+
+
+set_option maxHeartbeats 1000000 in
+/-- The hypotheses are inhabited, so the two theorems above are not vacuously true. This is
+`aluOn_initState`'s role, and the design's own power-up state is the witness.
+
+**The version an induction would want does not elaborate.** `aluOn_initState` drives its three
+reads with arbitrary values through `initState.apply`, and the same shape here -- eighteen
+reads, of which eleven are registers -- **exceeds 2,000,000 heartbeats**, ten times the
+default. The cost is `State.apply` folding eighteen entries over a twenty-two entry state and
+then thirty-one field proofs each reducing that fold by `whnf`. An induction has to re-enter
+the step lemma at whatever state the previous tick left, so it needs the arbitrary version;
+getting one will mean giving the state as a literal rather than computing it from the module. -/
+theorem divOn_initState :
+    DivOn riscvDiv.initState 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 :=
+  { rst := rfl, req := rfl, take := rfl, sgn := rfl, remSel := rfl, a := rfl, b := rfl, num := rfl, rem := rfl, dvsr := rfl, cnt := rfl, busy := rfl, doneR := rfl, negQ := rfl, negR := rfl, byZero := rfl, wantRem := rfl, dvnd := rfl
+    hAneg := ⟨_, rfl⟩, hBneg := ⟨_, rfl⟩, hUa := ⟨_, rfl⟩, hUb := ⟨_, rfl⟩, hStart := ⟨_, rfl⟩, hLast := ⟨_, rfl⟩, hT := ⟨_, rfl⟩, hGe := ⟨_, rfl⟩, hQbit := ⟨_, rfl⟩, hQuo := ⟨_, rfl⟩, hRmd := ⟨_, rfl⟩, hDone := ⟨_, rfl⟩, hY := ⟨_, rfl⟩ }
+
 /-! ### The model against the design -/
 
 private def report : String :=

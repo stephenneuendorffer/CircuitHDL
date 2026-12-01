@@ -1835,6 +1835,33 @@ an unbounded `2 * rem`. The two agree exactly when `rem < 2 ^ 64`, which holds b
 *reachable* states, the step equality is not a standalone lemma, and the work is one induction
 carrying the invariant rather than two results composed.
 
+**The clocked edge reduces, and `div_num_next` and `div_rem_next` are the design's transition
+function derived rather than transcribed.** They give `num` and `rem` after `settle` and the
+edge in terms of their values before, for an arbitrary `DivOn` state, kernel-only. **This is
+the first clocked edge reduced symbolically in the package** -- `CircuitHdlTest/Riscv/Alu.lean`
+stops at a combinational settle because an ALU has no edge. Measured serially: 47.2 s for the
+module and 8.6 s for the model, against a ~12.2 s import floor.
+
+Three things cost time getting there:
+
+- `divSteps` is a `List.filter` where `aluSteps` is a plain `map`, so `List.filter_cons`,
+  `List.filter_nil` and `Process.isSequential` have to join **both** `simp only` passes: the
+  recursion through `Stmt.execBlockingList` bottoms out on a `filter` of `[]` that the first
+  pass leaves untouched.
+- A docstring must sit directly on its declaration, so `set_option .. in` goes *above* the
+  `/--` rather than between. The same family as "doc comments do not stack".
+- **The witness an induction needs does not elaborate.** `aluOn_initState` drives its three
+  reads with arbitrary values through `initState.apply`; eighteen reads here, eleven of them
+  registers, **exceeds 2,000,000 heartbeats** -- ten times the default. The cost is `State.apply`
+  folding eighteen entries over a twenty-two entry state and thirty-one field proofs each
+  reducing that fold by `whnf`. `divOn_initState` is the power-up state with zeros instead,
+  which is enough for non-vacuity and useless to an induction; the arbitrary version will mean
+  giving the state as a literal rather than computing it from the module.
+
+So the gap is now two named pieces -- that witness, and
+`(num[62:0] ++ ofBool g).toNat = (2 * num.toNat) % 2 ^ 64 + g` with a subtraction that does not
+wrap -- rather than an open question about whether the approach works.
+
 #### Zicond, which shares the opcode and could not share the ALU
 
 `czero.eqz` writes zero when its second operand is zero and copies its first otherwise;
