@@ -1862,6 +1862,36 @@ So the gap is now two named pieces -- that witness, and
 `(num[62:0] ++ ofBool g).toNat = (2 * num.toNat) % 2 ^ 64 + g` with a subtraction that does not
 wrap -- rather than an open question about whether the approach works.
 
+**The bridge and the induction are done, and `hw_divides` is the result.** The design's own
+recurrence -- the pair of `BitVec` expressions `div_num_next` and `div_rem_next` say the
+registers follow -- run for its sixty-four iterations from the state a start loads, computes
+the quotient and the remainder for every dividend and every non-zero divisor. Kernel-only.
+
+Four things are worth carrying forward from building it:
+
+- **`BitVec.toNat_append` produces `|||`, which `omega` cannot read.** `Nat.two_pow_add_eq_or_of_lt`
+  converts it, soundly because an append's low part is bounded by construction. That one lemma
+  unlocks the whole bridge.
+- **The invariant enters as a hypothesis, not as an argument.** `rem < dvsr` is exactly what
+  makes the design's sliced `rem[63:0]` the model's unbounded `2 * rem`, and
+  `DivModel.step_rem_lt` -- the restoring step restores -- is what lets an induction re-enter
+  with it. The coupling predicted a section earlier shows up precisely there.
+- **Induct over the recurrence, not over `Sim.stepClock`.** `hwStep` is the transition theorems'
+  own pair of expressions lifted out of `State`, so sixty-four of them compose with no state
+  reasoning at all; the `State` work stays at one tick, where it was already done. Threading
+  `State` through would need `DivOn` preserved at every step.
+- **`norm_num` is Mathlib.** `2 ^ 64 = 2 * 2 ^ 63` goes through `omega`.
+
+What separates `hw_divides` from `riscvDiv` itself is now **one lemma**: that a state
+satisfying `DivOn` still satisfies it after a tick, with the registers advanced by `hwStep`.
+A first attempt at it timed out at **4,000,000 heartbeats** reducing settle-edge-settle, and
+the saving available is structural -- a settle writes only wires, so `DivOn` holds of the
+post-*edge* state and the step can be `edge ∘ settle` rather than `settle ∘ edge ∘ settle`.
+
+Measured serially under `taskset -c 12`: 50.9 s for `CircuitHdlTest/Riscv/DivModel.lean` and
+9.2 s for the model. A wall figure taken while another build runs is useless here -- one
+reading came back 219.8 s wall against 51.1 s user, and the user time is the one to quote.
+
 #### Zicond, which shares the opcode and could not share the ALU
 
 `czero.eqz` writes zero when its second operand is zero and copies its first otherwise;

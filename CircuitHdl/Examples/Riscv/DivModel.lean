@@ -235,5 +235,27 @@ theorem iterate_divides (d w a : Nat) (hd : 0 < d) (ha : a < 2 ^ w) :
   have h := iterate_spec d w hd a ha w (Nat.le_refl w)
   simpa [Nat.mod_one] using h
 
+
+/-! ### The step restores, which is what lets the loop be re-entered
+
+A restoring divider is named for this: the subtraction happens only where the divisor fits, so
+the remainder comes back below the divisor and the next step may assume what this one did.
+`iterate_spec` establishes it implicitly by computing `rem` as a modulus; stated separately it
+is what an induction *over the hardware* needs as its carried hypothesis, since there the
+remainder is a register rather than an expression. -/
+
+theorem step_rem_lt (d w : Nat) (hd : 0 < d) (s : DivModel) (h : s.rem < d) :
+    (step d w s).rem < d := by
+  rw [step]
+  have hb : (s.num / 2 ^ (w - 1)) % 2 < 2 := Nat.mod_lt _ (by omega)
+  by_cases hc : d ≤ 2 * s.rem + (s.num / 2 ^ (w - 1)) % 2 <;> simp [hc] <;> omega
+
+theorem iterate_rem_lt (d w : Nat) (hd : 0 < d) (s : DivModel) (h : s.rem < d) :
+    ∀ k, (iterate d w k s).rem < d := by
+  intro k
+  induction k with
+  | zero => exact h
+  | succ k ih => exact step_rem_lt d w hd _ ih
+
 end DivModel
 end CircuitHdl

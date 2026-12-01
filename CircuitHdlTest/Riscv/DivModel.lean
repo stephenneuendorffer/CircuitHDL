@@ -271,6 +271,193 @@ theorem divOn_initState :
   { rst := rfl, req := rfl, take := rfl, sgn := rfl, remSel := rfl, a := rfl, b := rfl, num := rfl, rem := rfl, dvsr := rfl, cnt := rfl, busy := rfl, doneR := rfl, negQ := rfl, negR := rfl, byZero := rfl, wantRem := rfl, dvnd := rfl
     hAneg := ⟨_, rfl⟩, hBneg := ⟨_, rfl⟩, hUa := ⟨_, rfl⟩, hUb := ⟨_, rfl⟩, hStart := ⟨_, rfl⟩, hLast := ⟨_, rfl⟩, hT := ⟨_, rfl⟩, hGe := ⟨_, rfl⟩, hQbit := ⟨_, rfl⟩, hQuo := ⟨_, rfl⟩, hRmd := ⟨_, rfl⟩, hDone := ⟨_, rfl⟩, hY := ⟨_, rfl⟩ }
 
+/-! ### The bridge from the design's `BitVec` to the model's `Nat`
+
+Four facts, none of them about division. `BitVec.toNat_append` gives `|||`, which `omega`
+cannot read, so the first restates it as arithmetic -- sound because the low part is bounded by
+construction, which is `Nat.two_pow_add_eq_or_of_lt`. The rest follow.
+
+`toNat_sub_of_le` is where the coupling bites: the design subtracts unconditionally in one arm
+of a multiplexer, and that subtraction is only the model's `t - d` because the arm is guarded
+by the comparison. A wrapping subtraction would be a different function. -/
+
+theorem toNat_append_eq {m n : Nat} (x : BitVec m) (y : BitVec n) :
+    (x ++ y).toNat = x.toNat * 2 ^ n + y.toNat := by
+  rw [BitVec.toNat_append, Nat.shiftLeft_eq, Nat.mul_comm x.toNat (2 ^ n),
+      Nat.two_pow_add_eq_or_of_lt y.isLt]
+
+theorem toNat_sub_of_le {n : Nat} (x y : BitVec n) (h : y.toNat ≤ x.toNat) :
+    (x - y).toNat = x.toNat - y.toNat := by
+  rw [BitVec.toNat_sub]
+  have hx := x.isLt
+  have : 2 ^ n - y.toNat + x.toNat = 2 ^ n + (x.toNat - y.toNat) := by omega
+  rw [this, Nat.add_mod_left, Nat.mod_eq_of_lt (by omega)]
+
+/-- The design's `t`, in arithmetic. The `% 2 ^ 64` is the sixty-fifth bit the design drops by
+slicing, and is what the invariant later discharges. -/
+theorem toNat_divT (numv : BitVec 64) (remv : BitVec 65) :
+    (divT numv remv).toNat = 2 * (remv.toNat % 2 ^ 64) + (numv.toNat / 2 ^ 63) % 2 := by
+  rw [divT, toNat_append_eq, BitVec.extractLsb_toNat, BitVec.extractLsb_toNat]
+  simp only [Nat.shiftRight_eq_div_pow, Nat.pow_zero, Nat.div_one]
+  omega
+
+/-- The design's shift-in of a quotient bit, in arithmetic. -/
+theorem toNat_numNext (numv : BitVec 64) (g : Bool) :
+    (BitVec.extractLsb 62 0 numv ++ BitVec.ofBool g).toNat
+      = (2 * numv.toNat) % 2 ^ 64 + (if g then 1 else 0) := by
+  have hpow : (2:Nat) ^ 64 = 2 * 2 ^ 63 := by omega
+  rw [toNat_append_eq, BitVec.extractLsb_toNat, BitVec.toNat_ofBool, hpow,
+      Nat.mul_mod_mul_left]
+  simp only [Nat.shiftRight_eq_div_pow, Nat.pow_zero, Nat.div_one, Nat.reduceSub,
+             Nat.reduceAdd, Nat.pow_one]
+  cases g <;> simp <;> omega
+
+/-! ### One tick is one `DivModel.step`
+
+**On states the invariant admits**, which is the coupling stated as a hypothesis rather than
+argued around: `m.rem < dvsrv.toNat` is what makes the design's sliced `rem[63:0]` the model's
+unbounded `2 * rem`, and the divisor being below `2 ^ 64` is what the design's own
+`dvsr = {0, ub}` guarantees. Neither can be dropped. -/
+
+section
+variable (numv : BitVec 64) (remv dvsrv : BitVec 65) (m : DivModel)
+
+theorem t_matches (hnum : numv.toNat = m.num) (hrem : remv.toNat = m.rem)
+    (hinv : m.rem < dvsrv.toNat) (hd : dvsrv.toNat < 2 ^ 64) :
+    (divT numv remv).toNat = 2 * m.rem + (m.num / 2 ^ 63) % 2 := by
+  rw [toNat_divT, hnum, hrem, Nat.mod_eq_of_lt (by omega)]
+
+/-- The quotient bit the design shifts in is the model's. -/
+theorem num_step (hnum : numv.toNat = m.num) (hrem : remv.toNat = m.rem)
+    (hinv : m.rem < dvsrv.toNat) (hd : dvsrv.toNat < 2 ^ 64) :
+    (BitVec.extractLsb 62 0 numv ++ BitVec.ofBool (dvsrv.ule (divT numv remv))).toNat
+      = (DivModel.step dvsrv.toNat 64 m).num := by
+  have ht := t_matches numv remv dvsrv m hnum hrem hinv hd
+  have hge : dvsrv.ule (divT numv remv)
+           = decide (dvsrv.toNat ≤ 2 * m.rem + (m.num / 2 ^ 63) % 2) := by
+    show decide _ = _
+    rw [ht]
+  rw [toNat_numNext, hge, hnum, DivModel.step]
+  by_cases hc : dvsrv.toNat ≤ 2 * m.rem + (m.num / 2 ^ 63) % 2 <;> simp [hc]
+
+/-- The restoring subtraction the design performs is the model's. -/
+theorem rem_step (hnum : numv.toNat = m.num) (hrem : remv.toNat = m.rem)
+    (hinv : m.rem < dvsrv.toNat) (hd : dvsrv.toNat < 2 ^ 64) :
+    (if BitVec.ofBool (dvsrv.ule (divT numv remv)) = 1#1
+     then divT numv remv - dvsrv else divT numv remv).toNat
+      = (DivModel.step dvsrv.toNat 64 m).rem := by
+  have ht := t_matches numv remv dvsrv m hnum hrem hinv hd
+  have hge : dvsrv.ule (divT numv remv) = decide (dvsrv.toNat ≤ (divT numv remv).toNat) := rfl
+  rw [DivModel.step]
+  simp only [Nat.reduceSub]
+  rw [← ht, hge]
+  by_cases hc : dvsrv.toNat ≤ (divT numv remv).toNat
+  · simp [hc, toNat_sub_of_le _ _ hc]
+  · simp [hc]
+
+end
+
+/-! ### The two joined: one tick of `riscvDiv` is one `DivModel.step`
+
+The transition theorems give the design's next register as a `BitVec`; the bridge says what
+that `BitVec` is as a number. Composing them is a rewrite, and the result is the statement the
+induction will step with -- **for the iterating phase only**, which is the hypothesis pair
+`hns` and `hbusy`: the design also has a load phase and a hold phase, and the model's
+`iterate` describes neither.
+
+What stands between this and `DivModel.iterate_divides` applied to `riscvDiv` is the induction
+itself, which needs two things this file does not have: the arbitrary-value witness
+`divOn_initState` cannot afford, and the preservation of `m.rem < dvsrv.toNat` across a step,
+so the hypothesis is available again at the next one. -/
+
+theorem div_tick_num (σ : State) (rstv reqv takev sgnv remSelv : BitVec 1) (av bv : BitVec 64)
+    (numv : BitVec 64) (remv dvsrv : BitVec 65) (cntv : BitVec 7)
+    (busyv donev negQv negRv byZv wantRv : BitVec 1) (dvndv : BitVec 64) (m : DivModel)
+    (h : DivOn σ rstv reqv takev sgnv remSelv av bv numv remv dvsrv cntv
+           busyv donev negQv negRv byZv wantRv dvndv)
+    (hns : ¬ (reqv &&& busyv.not &&& donev.not = 1#1)) (hbusy : busyv = 1#1)
+    (hnum : numv.toNat = m.num) (hrem : remv.toNat = m.rem)
+    (hinv : m.rem < dvsrv.toNat) (hd : dvsrv.toNat < 2 ^ 64) :
+    ∃ v : BitVec 64, afterTick σ `num = .ok (Value.mk 64 v)
+                   ∧ v.toNat = (DivModel.step dvsrv.toNat 64 m).num := by
+  refine ⟨_, div_num_next σ rstv reqv takev sgnv remSelv av bv numv remv dvsrv cntv
+            busyv donev negQv negRv byZv wantRv dvndv h, ?_⟩
+  rw [if_neg hns, if_pos hbusy]
+  exact num_step numv remv dvsrv m hnum hrem hinv hd
+
+theorem div_tick_rem (σ : State) (rstv reqv takev sgnv remSelv : BitVec 1) (av bv : BitVec 64)
+    (numv : BitVec 64) (remv dvsrv : BitVec 65) (cntv : BitVec 7)
+    (busyv donev negQv negRv byZv wantRv : BitVec 1) (dvndv : BitVec 64) (m : DivModel)
+    (h : DivOn σ rstv reqv takev sgnv remSelv av bv numv remv dvsrv cntv
+           busyv donev negQv negRv byZv wantRv dvndv)
+    (hns : ¬ (reqv &&& busyv.not &&& donev.not = 1#1)) (hbusy : busyv = 1#1)
+    (hnum : numv.toNat = m.num) (hrem : remv.toNat = m.rem)
+    (hinv : m.rem < dvsrv.toNat) (hd : dvsrv.toNat < 2 ^ 64) :
+    ∃ v : BitVec 65, afterTick σ `rem = .ok (Value.mk 65 v)
+                   ∧ v.toNat = (DivModel.step dvsrv.toNat 64 m).rem := by
+  refine ⟨_, div_rem_next σ rstv reqv takev sgnv remSelv av bv numv remv dvsrv cntv
+            busyv donev negQv negRv byZv wantRv dvndv h, ?_⟩
+  rw [if_neg hns, if_pos hbusy]
+  exact rem_step numv remv dvsrv m hnum hrem hinv hd
+
+/-! ### The induction, over the hardware's own recurrence
+
+`hwStep` is the pair of expressions `div_num_next` and `div_rem_next` say the design computes
+each tick, lifted out of `State` so that sixty-four of them can be composed. `hw_divides` is
+the result: run from the state `start` loads, the design's recurrence yields the quotient and
+the remainder, for every dividend and every non-zero divisor.
+
+**The induction is over `hwStep` rather than over `Sim.stepClock`, and that is the whole
+trick.** Threading `State` through sixty-four ticks needs a lemma saying the post-tick state
+satisfies `DivOn` again -- and `divOn_initState`'s note records what that costs. Lifting the
+recurrence out first leaves the `State` reasoning at one tick, where it is already done.
+
+So what separates this from `riscvDiv` itself is now **one named lemma**: that a state
+satisfying `DivOn` still satisfies it after a tick, with the registers advanced by `hwStep`.
+Everything either side of that is proved. -/
+
+/-- One tick of the design's datapath, on the register pair alone. -/
+def hwStep (dvsrv : BitVec 65) (p : BitVec 64 × BitVec 65) : BitVec 64 × BitVec 65 :=
+  (BitVec.extractLsb 62 0 p.1 ++ BitVec.ofBool (dvsrv.ule (divT p.1 p.2)),
+   if BitVec.ofBool (dvsrv.ule (divT p.1 p.2)) = 1#1
+   then divT p.1 p.2 - dvsrv else divT p.1 p.2)
+
+def hwIter (dvsrv : BitVec 65) : Nat → (BitVec 64 × BitVec 65) → BitVec 64 × BitVec 65
+  | 0, p => p
+  | k + 1, p => hwStep dvsrv (hwIter dvsrv k p)
+
+/-- The hardware's recurrence tracks the model's, carrying `rem < dvsr` as the induction
+hypothesis -- the one fact the bridge needs and the design does not state. -/
+theorem hwIter_matches (dvsrv : BitVec 65) (hd : dvsrv.toNat < 2 ^ 64) (hd0 : 0 < dvsrv.toNat)
+    (numv : BitVec 64) (remv : BitVec 65) (m : DivModel)
+    (hnum : numv.toNat = m.num) (hrem : remv.toNat = m.rem) (hinv : m.rem < dvsrv.toNat) :
+    ∀ k, (hwIter dvsrv k (numv, remv)).1.toNat = (DivModel.iterate dvsrv.toNat 64 k m).num
+       ∧ (hwIter dvsrv k (numv, remv)).2.toNat = (DivModel.iterate dvsrv.toNat 64 k m).rem := by
+  intro k
+  induction k with
+  | zero => exact ⟨hnum, hrem⟩
+  | succ k ih =>
+      obtain ⟨ih1, ih2⟩ := ih
+      have hpres : (DivModel.iterate dvsrv.toNat 64 k m).rem < dvsrv.toNat :=
+        DivModel.iterate_rem_lt dvsrv.toNat 64 hd0 m hinv k
+      exact ⟨num_step _ _ _ _ ih1 ih2 hpres hd, rem_step _ _ _ _ ih1 ih2 hpres hd⟩
+
+/-- **The divider's datapath divides.** Sixty-four iterations of the design's own recurrence,
+from the state a start loads -- `num` the dividend, `rem` cleared, `dvsr` the divisor widened
+to sixty-five bits -- give the quotient and the remainder, for every 64-bit dividend and every
+non-zero divisor. -/
+theorem hw_divides (ua ub : BitVec 64) (hub : 0 < ub.toNat) :
+    (hwIter ((0#1) ++ ub) 64 (ua, 0)).1.toNat = ua.toNat / ub.toNat
+  ∧ (hwIter ((0#1) ++ ub) 64 (ua, 0)).2.toNat = ua.toNat % ub.toNat := by
+  have hdv : ((0#1) ++ ub).toNat = ub.toNat := by
+    rw [toNat_append_eq]; simp
+  have h := hwIter_matches ((0#1) ++ ub) (by rw [hdv]; exact ub.isLt) (by rw [hdv]; exact hub)
+              ua 0 (DivModel.start ua.toNat) rfl (by simp [DivModel.start])
+              (by simp [DivModel.start]; rw [hdv]; exact hub) 64
+  rw [hdv] at h
+  rw [DivModel.iterate_divides ub.toNat 64 ua.toNat hub ua.isLt] at h
+  exact h
+
 /-! ### The model against the design -/
 
 private def report : String :=
@@ -309,6 +496,13 @@ results. -/
 /-- info: 'CircuitHdl.DivModel.iterate_divides' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms DivModel.iterate_divides
+
+-- The design-side chain carries the same three and nothing compiled, so the whole result --
+-- model, bridge, transition and induction -- sits with the mesh deadlock theorem rather than
+-- with the refinement results.
+/-- info: 'CircuitHdl.hw_divides' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms hw_divides
 
 /-! ### The control
 
