@@ -448,10 +448,29 @@ the reason is worth keeping: unfolding `setCell` also hits the `σ`-rooted chain
 becomes a stuck `if σ.any ..` -- and once unfolded, `lookup_setCell_self` and
 `lookup_setCell_ne` no longer match, so the reads that *were* working stop working too.
 
-Two routes remain, neither tried. An unconditional `apply_setCell`,
-`σ.apply (p.setCell x c) = (σ.apply p).setCell x c`, which holds but wants an induction that
-`setCell`'s non-structural definition makes awkward. Or a `conv` that reduces the pending
-alone, leaving the `σ`-rooted chain to its lemmas. -/
+### How far the `apply` route got
+
+Two lemmas let the pending reduce without touching the `σ`-rooted chain, and both are proved
+kernel-only: `State.set_nil`, that `set` on `[]` is a one-element list, and
+`State.set_cons_ne`, that `set` on a cons with a fresh name pushes under the head. They fire
+only on a `[]`- or cons-rooted state, so `lookup_setCell_self` and `_ne` keep working on the
+chain rooted at `σ` -- which is the thing unfolding `setCell` destroyed.
+
+With those plus `State.apply`, `List.foldl_cons` and `List.foldl_nil`, **the `apply`
+disappears** and the innermost pending `set` becomes a literal. The field still does not close:
+exactly one `State.set` survives, the second of the eleven, applied to the literal `set_nil`
+produced.
+
+**And `set_cons_ne` fires on precisely that shape in isolation** -- `State.set [(`busy, c)]
+`cnt v`, by `simp +decide only` with just the two lemmas, and by an explicit `rw` discharging
+both side conditions with `decide`. In context it does not, with `+decide`, with a 4,000,000
+step budget, and with `List.any_nil`, `List.any_cons` and `beq_iff_eq` added for the
+discharger. That is the open question, and it is a question about simp's discharger rather
+than about the divider.
+
+**A trap met on the way.** `State` is an abbreviation for `List (Name × Cell)`, so `σ.set x v`
+resolves to `List.set` -- the index-based one -- and the error arrives as "expected Nat". Write
+`State.set σ x v`. -/
 
 /-- One tick of the design's datapath, on the register pair alone. -/
 def hwStep (dvsrv : BitVec 65) (p : BitVec 64 × BitVec 65) : BitVec 64 × BitVec 65 :=

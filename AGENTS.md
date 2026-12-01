@@ -1915,10 +1915,25 @@ stuck `if σ.any ..`, and once unfolded `lookup_setCell_self` and `lookup_setCel
 matching -- so the reads that were working break too. **Unfolding a definition can disable the
 lemmas that were doing the work.**
 
-Two routes remain, neither tried: an unconditional
-`σ.apply (p.setCell x c) = (σ.apply p).setCell x c`, which holds but wants an induction that
-`setCell`'s non-structural definition makes awkward; or a `conv` reducing the pending alone and
-leaving the `σ`-rooted chain to its lemmas.
+**The route that gets furthest** is two lemmas letting the pending reduce without touching the
+`σ`-rooted chain, both proved kernel-only: `State.set_nil`, that `set` on `[]` is a
+one-element list, and `State.set_cons_ne`, that `set` on a cons with a fresh name pushes under
+the head. They fire only on a `[]`- or cons-rooted state, so `lookup_setCell_self` and `_ne`
+go on working where unfolding `setCell` had broken them. With those plus `State.apply`,
+`List.foldl_cons` and `List.foldl_nil`, **the `apply` disappears** and the innermost pending
+`set` becomes literal.
+
+The field still does not close: exactly one `State.set` survives, the second of eleven,
+applied to the literal the base case produced. **And `set_cons_ne` fires on precisely that
+shape in isolation** -- by `simp +decide only` with just the two lemmas, and by an explicit
+`rw` discharging both side conditions with `decide` -- while in context it does not, with
+`+decide`, with a 4,000,000 step budget, and with `List.any_nil`, `List.any_cons` and
+`beq_iff_eq` added for the discharger. That is where it stands, and the question is now about
+simp's discharger rather than about the divider.
+
+**`State` is an abbreviation for `List (Name × Cell)`, so `σ.set x v` is `List.set`** -- the
+index-based one -- and the error arrives as "expected Nat" rather than as anything about
+states. Write `State.set σ x v`.
 
 **Two process notes, since both cost more than the bug did.** A reduction that has not
 finished in a few minutes where a comparable one took twenty seconds is *stuck*, not slow --
