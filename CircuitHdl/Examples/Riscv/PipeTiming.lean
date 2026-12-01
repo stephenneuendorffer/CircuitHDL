@@ -242,6 +242,128 @@ where
 def cycles (stream : List TimedInstr) (fuel : Nat) : Nat :=
   ((run stream fuel).getLast?.map (·.2 + 1)).getD 0
 
+/-! ### Fuel is enough, and the run says when
+
+`run` is bounded by a fuel argument, so every statement about it has to say that the budget
+was adequate -- and the budget is not a constant, since `CircuitHdlTest/Riscv/PipeTiming.lean`
+derives it from the stream once a division costs sixty-six cycles. These four results are what
+let a later theorem assume an adequate budget rather than carry one.
+
+The argument is a measure. A cycle moves **exactly one** instruction out of the machine or
+none, so `rest.length + inFlight st` falls by exactly the number of retirements reported, and
+a run can therefore never report more retirements than there are instructions. Combined with
+the fact that extra fuel only extends a run, a run that has reported one retirement an
+instruction is a run that more fuel cannot change.
+
+`#print axioms` gives `propext` and `Quot.sound` for all four: these sit with the mesh deadlock
+theorem and `CircuitHdl/SelectChain.lean` rather than with the compiled results.
+
+**None of this says the run terminates.** It says that *if* a budget retires everything then
+every larger budget agrees, which is what a theorem about `cycles` needs; whether some budget
+always exists is a termination argument about the state machine and is not made here. -/
+
+/-- Extra fuel only ever extends the run by one cycle's worth. -/
+theorem go_prefix_succ (st : PipeTiming) (rest : List (TimedInstr × Nat)) (tick f : Nat) :
+    run.go st rest tick f <+: run.go st rest tick (f + 1) := by
+  induction f generalizing st rest tick with
+  | zero => simp [run.go]
+  | succ n ih =>
+    unfold run.go
+    cases hs : st.step (Option.map (fun x => match x with | (i, k) => (k, i)) rest.head?) with
+    | mk retiring p =>
+      cases p with
+      | mk st' consumed =>
+        simp only [hs]
+        split
+        · exact List.prefix_rfl
+        · exact List.prefix_self_append_iff.mpr (ih _ _ _)
+
+/-- One if the slot holds an instruction. -/
+def slot (s : Option (Nat × TimedInstr)) : Nat := if s.isSome then 1 else 0
+
+/-- How many instructions the pipeline holds. -/
+def inFlight (st : PipeTiming) : Nat := slot st.fd + slot st.de + slot st.em + slot st.mw
+
+/-- Every cycle moves exactly one instruction out of the machine, or none. -/
+theorem step_measure (st : PipeTiming) (rest : List (TimedInstr × Nat)) :
+    (if (st.step (rest.head?.map fun x => match x with | (i, k) => (k, i))).2.2 && !rest.isEmpty
+       then rest.tail else rest).length
+      + inFlight (st.step (rest.head?.map fun x => match x with | (i, k) => (k, i))).2.1
+      + slot (st.step (rest.head?.map fun x => match x with | (i, k) => (k, i))).1
+    = rest.length + inFlight st := by
+  unfold step
+  cases rest <;> (repeat' split) <;> (try simp_all [inFlight, slot]) <;>
+    (repeat' split) <;> (try simp_all) <;> (try omega)
+
+@[simp] theorem slot_none : slot none = 0 := rfl
+@[simp] theorem slot_some (x : Nat × TimedInstr) : slot (some x) = 1 := rfl
+
+/-- The same, with the step's result named, which is the form the induction wants. -/
+theorem step_measure' (st : PipeTiming) (rest : List (TimedInstr × Nat))
+    (retiring : Option (Nat × TimedInstr)) (st' : PipeTiming) (consumed : Bool)
+    (h : st.step (rest.head?.map fun x => match x with | (i, k) => (k, i))
+           = (retiring, st', consumed)) :
+    (if consumed && !rest.isEmpty then rest.tail else rest).length + inFlight st' + slot retiring
+      = rest.length + inFlight st := by
+  have hm := step_measure st rest
+  rw [h] at hm
+  exact hm
+
+/-- The run reports at most one retirement per instruction the machine will ever hold. -/
+theorem go_length_le (st : PipeTiming) (rest : List (TimedInstr × Nat)) (tick f : Nat) :
+    (run.go st rest tick f).length ≤ rest.length + inFlight st := by
+  induction f generalizing st rest tick with
+  | zero => simp [run.go]
+  | succ n ih =>
+    unfold run.go
+    cases hs : st.step (Option.map (fun x => match x with | (i, k) => (k, i)) rest.head?) with
+    | mk retiring p =>
+      cases p with
+      | mk st' consumed =>
+        have hm := step_measure' st rest retiring st' consumed hs
+        have ihx := ih st' (if consumed && !rest.isEmpty then rest.tail else rest) (tick + 1)
+        simp only [hs]
+        cases retiring with
+        | none =>
+          rw [slot_none] at hm
+          split
+          · simp
+          · simp only [List.nil_append]; omega
+        | some kv =>
+          rw [slot_some] at hm
+          split
+          · simp; omega
+          · simp only [List.singleton_append, List.length_cons]; omega
+
+/-- Extra fuel only ever extends the run. -/
+theorem go_prefix (st : PipeTiming) (rest : List (TimedInstr × Nat)) (tick : Nat) {f g : Nat}
+    (h : f ≤ g) : run.go st rest tick f <+: run.go st rest tick g := by
+  induction g with
+  | zero => have : f = 0 := Nat.le_zero.mp h; subst this; exact List.prefix_rfl
+  | succ n ih =>
+    rcases Nat.lt_or_ge f (n + 1) with hlt | hge
+    · exact (ih (Nat.lt_succ_iff.mp hlt)).trans (go_prefix_succ st rest tick n)
+    · have : f = n + 1 := Nat.le_antisymm h hge
+      subst this; exact List.prefix_rfl
+
+/-- **Fuel sufficiency.** Once a run has reported a retirement for every instruction the
+machine will ever hold, more fuel changes nothing. -/
+theorem go_stable (st : PipeTiming) (rest : List (TimedInstr × Nat)) (tick : Nat) {f g : Nat}
+    (hfg : f ≤ g)
+    (hfull : (run.go st rest tick f).length = rest.length + inFlight st) :
+    run.go st rest tick g = run.go st rest tick f :=
+  (List.IsPrefix.eq_of_length_le (go_prefix st rest tick hfg)
+    (by have := go_length_le st rest tick g; omega)).symm
+
+/-- The same for `run`: a fuel budget that retires every instruction is enough, and any larger
+one gives the same answer. -/
+theorem run_stable (strm : List TimedInstr) {f g : Nat} (hfg : f ≤ g)
+    (hfull : (run strm f).length = strm.length) :
+    run strm g = run strm f := by
+  have hz : inFlight ({} : PipeTiming) = 0 := rfl
+  have hl : (strm.zipIdx).length = strm.length := by simp
+  exact go_stable {} strm.zipIdx 0 hfg (by rw [hl, hz]; simpa [run] using hfull)
+
 end PipeTiming
 
 end CircuitHdl
