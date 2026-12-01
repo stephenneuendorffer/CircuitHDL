@@ -364,6 +364,187 @@ theorem run_stable (strm : List TimedInstr) {f g : Nat} (hfg : f ≤ g)
   have hl : (strm.zipIdx).length = strm.length := by simp
   exact go_stable {} strm.zipIdx 0 hfg (by rw [hl, hz]; simpa [run] using hfull)
 
+/-! ### A stream that stalls nothing retires one instruction a cycle
+
+The statement that proves is not `cycles = n + 4`. It is the one about an **arbitrary**
+pipeline state, with the hazard-free baseline falling out as the corollary at the empty one:
+the uncommitted instructions are a four-place window, entry `j` of it retires at `tick + j`,
+and a `none` is a bubble that occupies its cycle and retires nothing.
+
+Inducting on the stream alone cannot work, because after one cycle the machine is no longer
+empty and the hypothesis no longer applies. Generalising over the state is what makes the
+induction go through, and it is also the better theorem: `go_tame` describes a run from any
+state, and `run_tame` is the corollary at the power-up one.
+
+**`cycles = n + 4` is not stated separately.** `run_tame` says instruction `j` retires at tick
+`j + 4`, which is strictly stronger and from which the total is arithmetic. A theorem about
+`cycles` would have to reason about `getLast?` of the result for no extra content.
+
+Two limits are worth naming at the point they are taken. `tame` forbids **loads** rather than
+load-*use* pairs, so the predicate is coarser than the interlock it stands in for; weakening it
+means a condition on adjacent entries rather than on single ones, and `loadUse` compares EX
+against ID while `casWait` reaches three stages back, so that version wants a window over the
+list. And the fuel hypothesis is `rest.length + 4 ≤ f`, which `run_stable` above turns into a
+statement about any adequate budget. -/
+
+/-- An instruction that stalls nothing: no redirect, no atomic, no division, no load. -/
+def tame (i : TimedInstr) : Bool := !i.taken && !i.isCas && !i.isDiv && !i.isLoad
+
+/-- A slot that stalls nothing, an empty one included. -/
+def optTame (s : Option (Nat × TimedInstr)) : Bool := s.elim true (fun x => tame x.2)
+
+theorem tame_taken {i : TimedInstr} (h : tame i = true) : i.taken = false := by
+  simp [tame] at h; exact h.1.1.1
+theorem tame_isCas {i : TimedInstr} (h : tame i = true) : i.isCas = false := by
+  simp [tame] at h; exact h.1.1.2
+theorem tame_isDiv {i : TimedInstr} (h : tame i = true) : i.isDiv = false := by
+  simp [tame] at h; exact h.1.2
+theorem tame_isLoad {i : TimedInstr} (h : tame i = true) : i.isLoad = false := by
+  simp [tame] at h; exact h.2
+
+/-- With nothing able to stall it, a cycle is a shift: the window moves one place, the oldest
+slot retires, and the fetched word enters. -/
+theorem step_tame (st : PipeTiming) (next : Option (Nat × TimedInstr))
+    (hdiv : st.divLeft = 0) (hfd : optTame st.fd) (hde : optTame st.de) (hem : optTame st.em)
+    (hnext : optTame next) :
+    st.step next =
+      (st.mw,
+       { fd := next, de := st.fd, em := st.de, mw := st.em, casPhase := false, divLeft := 0 },
+       next.isSome) := by
+  have hm : st.memBusy = false := by
+    cases hx : st.em with
+    | none => simp [memBusy, instr, hx]
+    | some x =>
+      rw [hx] at hem
+      simp [memBusy, instr, hx, tame_isCas (by simpa [optTame] using hem)]
+  have he : st.exBusy = false := by simp [exBusy, hdiv]
+  have hl : st.loadUse = false := by
+    cases hx : st.de with
+    | none => simp [loadUse, instr, hx]
+    | some x =>
+      rw [hx] at hde
+      cases hy : st.fd <;>
+        simp [loadUse, instr, hx, hy, tame_isLoad (by simpa [optTame] using hde)]
+  have hc : st.casWait = false := by
+    cases hx : st.fd with
+    | none => simp [casWait, instr, hx]
+    | some x =>
+      rw [hx] at hfd
+      simp [casWait, instr, hx, tame_isCas (by simpa [optTame] using hfd)]
+  have hb : ((instr st.fd).elim false (·.taken) || (instr st.de).elim false (·.taken)) = false := by
+    cases hx : st.fd <;> cases hy : st.de <;>
+      simp_all [instr, optTame, tame_taken]
+  -- The division counter is set from the instruction *entering* EX, which is `fd`.
+  have hfdd : ((st.fd.map Prod.snd).elim false (·.isDiv)) = false := by
+    cases hx : st.fd <;> simp_all [optTame, tame_isDiv]
+  unfold step
+  simp [hm, he, hl, hc, hb, hfdd]
+
+/-- The retirements a fully-advancing machine reports from a drain order: entry `j` leaves at
+`tick + j`, and a `none` is a bubble that occupies its cycle and retires nothing. -/
+def ticksOf : List (Option Nat) → Nat → List (Nat × Nat)
+  | [], _ => []
+  | none :: l, t => ticksOf l (t + 1)
+  | some k :: l, t => (k, t) :: ticksOf l (t + 1)
+
+/-- The uncommitted instructions, in the order they will leave. -/
+def drainOrder (st : PipeTiming) (rest : List (TimedInstr × Nat)) : List (Option Nat) :=
+  [st.mw.map Prod.fst, st.em.map Prod.fst, st.de.map Prod.fst, st.fd.map Prod.fst]
+    ++ rest.map (fun x => some x.2)
+
+/-- The drain order of a machine with a word waiting is its own head followed by the drain
+order after the shift. -/
+theorem drainOrder_cons (st : PipeTiming) (x : TimedInstr × Nat)
+    (xs : List (TimedInstr × Nat)) :
+    drainOrder st (x :: xs) =
+      st.mw.map Prod.fst ::
+        drainOrder { fd := some (x.2, x.1), de := st.fd, em := st.de, mw := st.em } xs := by
+  simp [drainOrder]
+
+/-- A trailing bubble is invisible: it retires nothing and nothing follows it. -/
+theorem ticksOf_append_none (l : List (Option Nat)) (t : Nat) :
+    ticksOf (l ++ [none]) t = ticksOf l t := by
+  induction l generalizing t with
+  | nil => rfl
+  | cons a l ih => cases a <;> simp [ticksOf, ih]
+
+/-- One cycle of the drain, with the stream already exhausted. -/
+theorem go_nil_succ (st : PipeTiming) (tick f : Nat)
+    (hdiv : st.divLeft = 0)
+    (hfd : optTame st.fd) (hde : optTame st.de) (hem : optTame st.em) :
+    run.go st [] tick (f + 1) =
+      ticksOf [st.mw.map Prod.fst] tick ++
+        (if st.fd = none ∧ st.de = none ∧ st.em = none then []
+         else run.go { fd := none, de := st.fd, em := st.de, mw := st.em } [] (tick + 1) f) := by
+  have hs := step_tame st none hdiv hfd hde hem (by simp [optTame])
+  simp only [run.go, List.head?_nil, Option.map_none, hs]
+  cases hm : st.mw <;> cases hf : st.fd <;> cases hd : st.de <;> cases he : st.em <;>
+    simp_all [ticksOf]
+
+/-- The stream exhausted, the machine drains in four cycles -- one for each stage, which is
+where the `+ 4` of the hazard-free baseline comes from. -/
+theorem go_drain (st : PipeTiming) (tick g : Nat)
+    (hdiv : st.divLeft = 0)
+    (hfd : optTame st.fd) (hde : optTame st.de) (hem : optTame st.em) :
+    run.go st [] tick (g + 4) = ticksOf (drainOrder st []) tick := by
+  have hn : optTame (none : Option (Nat × TimedInstr)) := by simp [optTame]
+  show run.go st [] tick (g + 3 + 1) = _
+  rw [go_nil_succ st tick (g + 3) hdiv hfd hde hem]
+  show _ ++ (if _ then _ else run.go _ [] (tick + 1) (g + 2 + 1)) = _
+  rw [go_nil_succ _ (tick + 1) (g + 2) rfl hn hfd hde]
+  show _ ++ (if _ then _ else _ ++ (if _ then _ else run.go _ [] (tick + 2) (g + 1 + 1))) = _
+  rw [go_nil_succ _ (tick + 2) (g + 1) rfl hn hn hfd,
+      go_nil_succ _ (tick + 3) g rfl hn hn hn]
+  cases hf : st.fd <;> cases hd : st.de <;> cases he : st.em <;> cases hm : st.mw <;>
+    simp_all [ticksOf, drainOrder, run.go, step_tame, optTame]
+
+/-- One cycle with the stream still supplying: the window shifts, the fetched word enters, and
+the test for the end cannot fire because the stream is not empty. -/
+theorem go_cons_succ (st : PipeTiming) (x : TimedInstr × Nat)
+    (xs : List (TimedInstr × Nat)) (tick f : Nat)
+    (hdiv : st.divLeft = 0)
+    (hfd : optTame st.fd) (hde : optTame st.de) (hem : optTame st.em) (hx : tame x.1) :
+    run.go st (x :: xs) tick (f + 1) =
+      ticksOf [st.mw.map Prod.fst] tick ++
+        run.go { fd := some (x.2, x.1), de := st.fd, em := st.de, mw := st.em } xs (tick + 1) f := by
+  have hs := step_tame st (some (x.2, x.1)) hdiv hfd hde hem (by simpa [optTame] using hx)
+  simp only [run.go, List.head?_cons, Option.map_some, hs]
+  cases hm : st.mw <;> simp_all [ticksOf]
+
+/-- **The hazard-free run, from any state.** The uncommitted instructions are a four-place
+window followed by the stream, and entry `j` of that order retires at `tick + j`. -/
+theorem go_tame (rest : List (TimedInstr × Nat)) (st : PipeTiming) (tick f : Nat)
+    (hdiv : st.divLeft = 0)
+    (hfd : optTame st.fd) (hde : optTame st.de) (hem : optTame st.em)
+    (hrest : ∀ x ∈ rest, tame x.1)
+    (hf : rest.length + 4 ≤ f) :
+    run.go st rest tick f = ticksOf (drainOrder st rest) tick := by
+  induction rest generalizing st tick f with
+  | nil =>
+    obtain ⟨g, rfl⟩ : ∃ g, f = g + 4 := ⟨f - 4, by simp at hf; omega⟩
+    exact go_drain st tick g hdiv hfd hde hem
+  | cons x xs ih =>
+    obtain ⟨g, rfl⟩ : ∃ g, f = g + 1 := ⟨f - 1, by simp at hf; omega⟩
+    have hx : tame x.1 := hrest x (List.mem_cons_self ..)
+    rw [go_cons_succ st x xs tick g hdiv hfd hde hem hx,
+        ih _ (tick + 1) g rfl (by simpa [optTame] using hx) hfd hde
+          (fun y hy => hrest y (List.mem_cons_of_mem _ hy)) (by simp at hf ⊢; omega)]
+    rw [drainOrder_cons]
+    cases hm : st.mw <;> simp [ticksOf]
+
+/-- **The hazard-free baseline.** From the power-up state, a stream that stalls nothing retires
+instruction `j` at tick `j + 4` -- which is the `n + 4` of the informal statement, in the
+stronger per-instruction form rather than as a total.
+
+The four bubbles at the head of the drain order are the fill, one per stage. -/
+theorem run_tame (strm : List TimedInstr) (f : Nat)
+    (h : ∀ i ∈ strm, tame i) (hf : strm.length + 4 ≤ f) :
+    run strm f = ticksOf (drainOrder {} strm.zipIdx) 0 := by
+  refine go_tame strm.zipIdx {} 0 f rfl (by simp [optTame]) (by simp [optTame])
+    (by simp [optTame]) ?_ (by simpa using hf)
+  intro x hx
+  exact h x.1 (List.fst_mem_of_mem_zipIdx hx)
+
 end PipeTiming
 
 end CircuitHdl

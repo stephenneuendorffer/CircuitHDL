@@ -1997,14 +1997,53 @@ and a busy MEM holds ID/EX, so the unit keeps iterating while the atomic occupie
 what makes `divcas` retire its division at 77 rather than 78, and the model reproduces the
 figure the design measures.
 
-**This is a theorem-free model of the pipeline, not the pipeline**, in
-`CircuitHdl/SelectChain.lean`'s register: nothing derives it from
-`CircuitHdl/Examples/Riscv/Pipelined.lean`, the two are written to agree, and the conformance
-check is what notices when they stop. The three theorems the model is shaped to carry -- the
-hazard-free baseline of `n + 4`, the lower bound, monotonicity in hazards -- are **not written
-yet**. The model is a fold over a list with a small state, so induction works there where it
-does not on `Sim.stepClock`, which is the whole reason it is the tractable form of the temporal
-reasoning the memory-model section says is missing.
+**This is a model of the pipeline, not the pipeline**, in `CircuitHdl/SelectChain.lean`'s
+register: nothing derives it from `CircuitHdl/Examples/Riscv/Pipelined.lean`, the two are
+written to agree, and the conformance check is what notices when they stop. What it is *not* is
+theorem-free any more, which is the whole reason for having a model: it is a fold over a list
+with a small state, so induction works there where it does not on `Sim.stepClock`.
+
+#### The baseline is proved, and the induction needed the pipeline in the hypothesis
+
+`run_tame` says a stream that stalls nothing retires instruction `j` at tick `j + 4`. Five
+supporting results get there, all kernel-only (`propext`, `Quot.sound`):
+
+| | |
+|---|---|
+| `step_tame` | with nothing able to stall it, a cycle is a shift |
+| `go_nil_succ`, `go_drain` | the stream exhausted, the machine drains in four cycles -- one a stage, which is where the `+ 4` is |
+| `go_cons_succ`, `go_tame` | from **any** state: the uncommitted instructions are a four-place window followed by the stream, and entry `j` of that order retires at `tick + j` |
+
+**Inducting on the stream alone cannot work**, and that is the thing to carry away. After one
+cycle the machine is no longer empty, so the hypothesis no longer applies. Generalising over
+the pipeline state fixes it and gives the better theorem -- `n + 4` is `go_tame`'s value at the
+power-up state, and the per-instruction form is strictly stronger than a statement about
+`cycles`, which would only add `getLast?` reasoning.
+
+Fuel is handled separately by four more results, `step_measure` through `run_stable`. The
+measure is `rest.length + inFlight st` and `step_measure` is an **equality**: every branch of
+`step` conserves it exactly against the retirement reported, which makes the length bound a
+short induction rather than an invariant argument. **Termination is not claimed** -- the
+statement is that *if* a budget retires everything then every larger budget agrees.
+
+Three things cost time and will again:
+
+- **`set` is a Mathlib tactic**, so a subterm cannot be named. The `if`-expression for the
+  shifted stream has to stay syntactically identical across hypothesis, induction hypothesis
+  and goal for `omega` to treat it as one atom.
+- **`simp_all` destroys exactly that**, rewriting `consumed && !rest.isEmpty` in the
+  hypotheses and not the goal. And `simp_all [run.go, step]` exhausts the heartbeat budget, so
+  `step` has to be discharged into a rewrite first.
+- **`rw` cannot build a motive through the `match` on `step`'s tuple.** `simp only [hs]` with
+  the step equation as a hypothesis does it; `cases hs : st.step …` with the lambda spelled as
+  the goal spells it is the other way in.
+
+**Two of the three theorems remain.** `tame` forbids *loads* rather than load-use pairs, so
+the baseline is coarser than the interlock it stands for; weakening it wants a window over the
+list, since `loadUse` compares EX against ID and `casWait` reaches three stages back. The
+lower bound is false without a fuel hypothesis and with one needs the four-cycle drain to hold
+through stalls. Monotonicity in hazards is not yet *statable* here -- it needs an ordering on
+streams the model respects, and there is no candidate.
 
 Serially on an idle core, two clean readings agreeing to 2%: **89.1 s** and **90.6 s** for
 `CircuitHdlTest/Riscv/PipeTiming.lean`, and 9.0 s for the model, against the 12.2 s import
