@@ -33,18 +33,31 @@ execute, with the effects the ISA gives them, and that is what the pair of check
 the pipeline is for. The driver carries the two addresses the core presented on the *previous*
 tick and answers those, rather than answering the address it is looking at.
 
-**One phase a tick, where the single-cycle core needs two.** Everything this driver reads --
-`iaddr`, `daddr`, `dwrite`, `dwdata`, `mw_valid`, `mw_pc` -- is a register or a wire driven
-straight from one, so none of it depends on `instr` or `drdata` and a settle would compute what
-`Sim.stepClock`'s own leading settle computes anyway. `CircuitHdlTest/Riscv.lean` cannot do
-this: in the single-cycle core `daddr` is `aluY` and `dwrite` is `isStore`, both combinational
-in the instruction word, so the address is unknowable until the word has been driven and the
-logic settled.
+**The answer is driven and settled before the port is read**, which this driver did not do
+until `pCasSlot` existed, and the history is worth keeping because the broken version looked
+right for a long time.
 
-What removes the dependency is **registering the address between stages**, not the memory
-latency -- the EX/MEM register is what makes `daddr` a register, and it was there before the
-memories became synchronous. The second settle was unnecessary from the moment this design
-existed, and dropping it took the module from 45.1 s to 39.1 s, measured serially under `taskset -c 12`.
+Most of what the driver reads -- `iaddr`, `daddr`, `mw_valid`, `mw_pc` -- is a register or a
+wire driven straight from one, so none of it depends on `instr` or `drdata`. `dwrite` was in
+that list and stopped being in it when `amocas.d` arrived: an atomic presents its conditional
+write in the second of its two MEM cycles with `dwrite` gated by `casHit`, and `casHit` is a
+comparison against `drdata`. The port's write enable is combinational in the word the port
+returned, so a sample taken before the answer is driven is a sample against the *previous*
+answer.
+
+**Every compare-and-swap program passed anyway**, by an accident of the comparand interlock.
+`pCas` and `pCasAlias` both stall their atomics in ID waiting for `rd`, and a payload advances
+into EX/MEM whether or not its valid bit does, so the atomic's address sits on `daddr` for
+several ticks before the atomic is valid in MEM -- long enough that the stale answer is the
+word at the right address. `pCasSlot` is the first program whose atomic is not preceded by a
+stall, and it reported `retire 14 x14 90 against 123`: a swap declining because `casHit`
+compared against the word at the address of the `addi` that had been in MEM two ticks earlier.
+The design was right and the driver was wrong, which is the harder of the two to notice.
+
+`CircuitHdlTest/Riscv.lean` has paid for this phase since compare-and-swap was added to the
+single-cycle core, and `AGENTS.md` records it as the thing that caught the memory protocol
+breaking silently there. This file is the second time the same hazard has been met, and the
+second time a *new program* rather than a reading of the code is what found it.
 
 **The MEM/WB register is read through `Query`, not through a debug port.** `VeirBridge` keys a
 netlist state by the design's own register names, so the same driver reads `mw_valid` and
@@ -166,15 +179,18 @@ where
             (`drdata, Value.ofNat 64 ((hist.getD stale (hist.headD [])).getD prevD 0).toNat),
             (`rst, Value.ofNat 1 0) ]
         -- What the core is presenting *during* this tick, to be answered on the next one, and
-        -- what retires at this tick's edge. All of it is read from `σ` without settling first:
-        -- see the note above on why one phase suffices.
-        let q := s.query σ
+        -- what retires at this tick's edge. The answer is driven and settled *before* any of
+        -- it is read, because `dwrite` depends on `drdata` through an atomic's `casHit`: see
+        -- the note above on the phase this costs and the program that found it necessary.
+        let σs := s.settle σ drive
+        guard (s.ok σs)
+        let q := s.query σs
         let iaddr ← q.valueOf? `iaddr
         let daddr ← q.valueOf? `daddr
         let dwrite ← q.valueOf? `dwrite
         let dwdata ← q.valueOf? `dwdata
         let idx := RiscvModel.wordAt (BitVec.ofNat 64 daddr)
-        let σ' := s.stepClock `clk σ drive
+        let σ' := s.stepClock `clk σs drive
         guard (s.ok σ')
         -- A store commits at the edge of the tick its address is presented, so the word is in
         -- place for any read answered from the next tick onwards.
@@ -280,7 +296,8 @@ private def budgets : List (String × Nat × Nat) :=
   [ ("arith", 22, 32), ("loop", 19, 44), ("jump", 5, 24),
     ("mem", 10, 24), ("branch", 13, 40),
     ("loaduse", 8, 24), ("fwdpri", 6, 20),
-    ("cas", 10, 40), ("casalias", 10, 40) ]
+    ("cas", 10, 40), ("casalias", 10, 40),
+    ("mempair", 7, 24), ("casslot", 15, 48) ]
 
 /-- Programs this core cannot run, and why. **Empty, and kept rather than deleted**: the
 guards below are what stop the shared list and this one drifting apart again, and an empty
@@ -315,6 +332,8 @@ loaduse: ok
 fwdpri: ok
 cas: ok
 casalias: ok
+mempair: ok
+casslot: ok
 -/
 #guard_msgs in
 #eval IO.println (report riscvPipelined)
@@ -340,6 +359,8 @@ loaduse: ok
 fwdpri: ok
 cas: ok
 casalias: ok
+mempair: ok
+casslot: ok
 -/
 #guard_msgs in
 #eval IO.println (report pipeNet)
@@ -389,6 +410,8 @@ loaduse: 8 instrs in 14 ticks (trace 18)
 fwdpri: 6 instrs in 10 ticks (trace 16)
 cas: 10 instrs in 20 ticks (trace 30)
 casalias: 10 instrs in 21 ticks (trace 29)
+mempair: 7 instrs in 11 ticks (trace 20)
+casslot: 15 instrs in 20 ticks (trace 43)
 -/
 #guard_msgs in
 #eval IO.println timing
@@ -437,6 +460,7 @@ noFwdEX/loaduse: retire 3 x3 0 against 90
 noFwdEX/fwdpri: retire 2 x2 5 against 7
 noFwdEX/cas: retire 5 x3 0 against 90
 noFwdEX/casalias: retire 3 x1 0 against 64
+noFwdEX/casslot: retire 13 x3 0 against 90
 noFwdMEM/arith: retire 4 x5 305418240 against 305418233
 noFwdMEM/loop: retire 3 x1 0 against 1
 noFwdMEM/mem: retire 3 x3 0 against 90
@@ -444,6 +468,7 @@ noFwdMEM/loaduse: retire 3 x3 0 against 90
 noFwdMEM/fwdpri: retire 3 x3 5 against 7
 noFwdMEM/cas: retire 5 x3 0 against 90
 noFwdMEM/casalias: retire 6 x3 0 against 123
+noFwdMEM/mempair: retire 5 x4 0 against 11
 fwdPriority/fwdpri: retire 2 x2 5 against 7
 noBypass/arith: retire 3 x4 7 against 305418247
 noBypass/loop: retire 4 x2 1 against 2
@@ -451,12 +476,14 @@ noBypass/mem: retire 3 x3 0 against 90
 noBypass/loaduse: retire 3 x3 0 against 90
 noBypass/fwdpri: retire 4 x1 6 against 8
 noBypass/cas: retire 8 x5 0 against 123
-noBypass/casalias: retire 6 x3 64 against 123
+noBypass/mempair: retire 5 x4 0 against 11
+noBypass/casslot: retire 13 x3 0 against 90
 noLoadUse/loaduse: retire 4 x4 65 against 91
 flushOne/loop: retire 6 pc 28 against 12
 flushOne/jump: retire 2 pc 8 against 12
 flushOne/branch: retire 5 pc 20 against 24
-noCasWait/cas: retire 9 x7 99 against 123
+noCasWait/cas: retire 8 x5 90 against 123
+noCasWait/casalias: retire 6 x3 64 against 123
 -/
 #guard_msgs in
 #eval IO.println bentReport

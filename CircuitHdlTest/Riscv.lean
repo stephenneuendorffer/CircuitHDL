@@ -228,6 +228,8 @@ loaduse: ok
 fwdpri: ok
 cas: ok
 casalias: ok
+mempair: ok
+casslot: ok
 -/
 #guard_msgs in
 #eval IO.println (report riscv)
@@ -263,6 +265,8 @@ loaduse: ok
 fwdpri: ok
 cas: ok
 casalias: ok
+mempair: ok
+casslot: ok
 -/
 #guard_msgs in
 #eval IO.println (report riscvNet)

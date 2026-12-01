@@ -1735,7 +1735,24 @@ source-module convention does not apply to it.
   reached only from MEM, instructions traverse MEM in program order, the port is single, and
   there is no store buffer for a load to run ahead of. The obligation stops being structural
   the moment a design issues two memory operations in a cycle, which is what the three-issue
-  core's `riscvIssue` forbids and where this machinery will be paid for.
+  core's `riscvIssue` forbids -- and **the same two families run against that core**, in
+  `CircuitHdlTest/Riscv/MemoryOrderSuperscalar.lean`, where they check a rule rather than
+  restate a consequence. The control there is the design with the rule deleted rather than a
+  lagging memory, and it fails 30 of the 64 members the controls run over.
+
+The families are in `CircuitHdlTest/Riscv/MemoryFamily.lean` and three modules are siblings
+over it: `MemoryOrder.lean` (the five-stage core's load-and-store family),
+`MemoryOrderAtomic.lean` (its atomic family and the lagging-memory control) and
+`MemoryOrderSuperscalar.lean`. Generating the programs costs nothing and running them is the
+whole expense, so the split is free, and it was forced twice over -- once by the three-issue
+half (one module measured **194.5 s**) and once by the settle an atomic's write enable needs,
+which took the five-stage half alone from 109.3 s to **147.7 s**. Apart, the three are 94.9 s,
+95.9 s and 61.8 s.
+
+**Half again as many settles a tick is what that correctness fix in a driver cost**, and it is
+paid by every module driving the design rather than only by the one that needed it:
+`CircuitHdlTest/Riscv/Pipelined.lean` went from 48.6 s to 62.9 s and 59.9 s on two readings,
+and two of those modules had to be split. Worth knowing before adding a phase to a tick.
 - **The family is every interleaving of four memory operations** over two addresses and two
   values, 256 programs, following `allSchedules`'s idiom of enumerating a bounded family rather
   than choosing members by taste. Two details earn their place: both values reach the same
@@ -1768,6 +1785,162 @@ settle-edge-settle over 92 statements plus two flattened ALUs, where the ALU's *
 induction over a *model* of the pipeline with sequence-numbered instructions, in
 `CircuitHdl/SelectChain.lean`'s arrangement -- a theorem about a model of the thing, with a
 conformance check closing the gap -- and it is not attempted yet.
+
+### The three-issue core, and what width does and does not buy
+
+`CircuitHdl/Examples/Riscv/Superscalar.lean` is the same instruction set and nearly the same
+boundary as the five-stage core -- three instruction words arrive per cycle instead of one and
+the data port is unchanged -- with three of everything a pipeline has one of, except two. One
+data port and one fetch pointer are the design.
+
+`CircuitHdl/Examples/Riscv/Issue.lean` is the policy, in `riscvHazard`'s arrangement and for
+its three reasons. It decides `nIssue`, six forwarding sources per operand, and the ID bypass;
+the datapath decides none of it.
+
+#### The fetch buffer, which has no scalar counterpart and is where the design is
+
+A three-wide machine consumes between zero and three words a cycle and a synchronous memory
+delivers exactly three, a cycle after the address. **No three-word window reconciles those**,
+and the reason is worth stating because two plausible designs fail on it: the address of the
+next group must be chosen a cycle before `nIssue` is known, so a window that is exactly a
+group is always either short or over-filled. Deriving the invariant and finding it
+contradictory is five minutes; discovering it by debugging a lost instruction is not.
+
+So there is a six-word buffer, `pc` points at the first word neither buffered nor requested,
+and the invariant is `pc = fb_pc + 4 * fb_n + (fb_pend ? 12 : 0)`. A request is made only when
+its answer will fit, and the answer to a request not made is dropped. **Six is the smallest
+depth that never starves** -- three to issue a full group and three in flight.
+
+**Bypassing the buffer is worth a cycle on every redirect**, and the measurement is the reason
+to keep it: with the answer latched into `fb` and ID reading `fb` alone, `pLoop` took **35**
+ticks against the five-stage core's 31. A three-wide machine losing to a scalar one is the
+shape of answer that says a front end is too deep. ID reads the buffered words and then the
+port behind them, and the figure is 30.
+
+#### What the width buys, which is a number and not a claim
+
+Retirements over ticks, pinned in `CircuitHdlTest/Riscv/Superscalar.lean` against the
+five-stage core's own figures in `CircuitHdlTest/Riscv/Pipelined.lean`:
+
+| | instructions | five-stage | three-issue |
+|---|---|---|---|
+| `arith` | 22 | 26 | **12** |
+| `loop` | 19 | 31 | **30** |
+| `mempair` | 7 | 11 | 9 |
+
+**2.2x and 1.03x, and the pair is the whole story of in-order width.** `pArith` is twenty-two
+independent instructions and every group issues three. `pLoop`'s body is three instructions of
+which the second reads what the first writes and the third is a branch, so a group is never
+more than two wide and the front end refills every iteration. Widening a machine that spends
+its time in a loop like that is how a design gets slower and more expensive at once.
+`pMemPair` is the same observation from the other cause: one data port, so four memory
+operations in seven instructions use a width of one.
+
+156 `seq.firreg`s and 2759 operations against the five-stage core's 77 and 1003. Both are a
+shade under three times: 2.75 on the operations, and 2.76 on the registers once the thirty-two
+register-file entries both designs carry are taken off either side.
+
+#### Two rules that are not about hazards
+
+- **One memory operation per group**, because there is one data port. That is the rule the
+  machine's memory ordering rests on, and the point at which sequential consistency stops
+  being a consequence of the pipeline and becomes a line of policy. See the memory-model
+  section above for what it is checked against.
+- **An atomic issues only in slot 0.** The stated reason is the comparand read port -- Zacas
+  puts the comparand in `rd`, so an atomic in any slot would mean nine thirty-two way read
+  multiplexers where seven suffice. The *unstated* reason is load-bearing and was found after
+  the fact: `rawHit` compares an earlier slot's `rd` against this slot's `rs1` and `rs2` only,
+  so an atomic's third source is not in the intra-group dependency check at all. Confining
+  atomics to slot 0, which has no earlier slot, is what makes that safe.
+
+#### The survey is families rather than one product, and the compiled path pays for it
+
+`CircuitHdlTest/Riscv/Hazard.lean` sweeps the scalar policy's whole input space as a product.
+The same argument -- the unit compares register numbers only for equality -- applies here and
+the same product does not: six producers rather than two take `4 ^ 4 * 2 ^ 4` to
+`4 ^ 7 * 2 ^ 12`. `CircuitHdlTest/Riscv/Issue.lean` is twelve families totalling 2126 cases,
+each complete over one structural reading of the policy, and each reading is written down
+beside it. Every one of the fourteen `IssueBug` settings is caught, each by the family written
+for it.
+
+**One settle answers every output**, where the scalar file re-settles per output read. That is
+affordable on a 25-statement unit and not on a 123-statement one, and it costs a record type.
+
+**`Module.fastSim` helps one of these two files and not the other**, which is worth knowing
+before reaching for it:
+
+| | `Module.sim` | with the mutations on `Module.fastSim` |
+|---|---|---|
+| `CircuitHdlTest/Riscv/Issue.lean` | 70.9 s, 74.3 s | 76.1 s |
+| `CircuitHdlTest/Riscv/Superscalar.lean` | 249.7 s | **68.2 s** |
+
+Both serially under `taskset -c 12`, and the two readings in the first row are the same
+configuration twice -- which is the point of giving both. **The compiled path buys nothing
+measurable there**, not that it is slower; 76.1 against a spread of 70.9 to 74.3 is not a
+result. Its gain is per *tick*, and the issue survey settles a combinational unit once per
+case from its power-up state, so what dominates is building a twenty-entry input vector and
+reading seven outputs back, which both engines pay alike. The superscalar's controls are 154
+runs of a 366-statement design at tens of ticks each, which is the shape the plan is for, and
+there it is a factor of 3.7.
+
+So the survey stays on the specification and the controls do not, and `surveyAgrees` and the
+second `reportOn` line are what license the latter. `CircuitHdlTest/Plan.lean` is still the
+reason to believe the compiled path; these two designs are the largest the two have been
+compared on.
+
+#### Three mutations came back CLEAN, and each was worth more than the eleven that did not
+
+- **`flushOne`** -- the datapath read `taken` where it should have read the policy unit's
+  `flushIF`, so that output had no reader. **This is the second time that exact mutation has
+  been left green by that exact defect**, the first being the five-stage core, and the lesson
+  demonstrably did not transfer by being written down here. If you wire a policy unit into a
+  datapath, grep the datapath for every output of the unit before running anything.
+- **`noMemLimit`** -- no program had two memory operations close enough together. `pMemPair`
+  exists for it, and is the one program of eleven that sees it.
+- **`noCasSlot`** -- `pCas`'s atomic *does* land in slot 2, and the mutation *does* let it
+  issue there, and the comparand read that only slot 0 has happened to name the same register,
+  because slot 0 of that group is the `addi` that loads the comparand. `pCasSlot` is thirteen
+  instructions of filler around one atomic for no other reason than to break that coincidence
+  -- an atomic reaches a non-zero slot only when its comparand was written four groups back,
+  which is what the comparand interlock enforces.
+
+**`noWindow` fails as a *refusal* rather than a wrong value.** Issuing a slot the buffer does
+not hold makes `nIssue` exceed what is available, the shift underflows, and the evaluator
+raises on an out-of-range select. The datapath's in-range argument for those indices is a
+consequence of the policy being right, and that is what says so.
+
+#### A new program found the five-stage core's testbench wrong
+
+`pCasSlot` reported `retire 14 x14 90 against 123` on `riscvPipelined`, which had been green
+over nine programs. The design was right. `dwrite` depends on `drdata` through an atomic's
+`casHit`, so a driver that samples the port before driving the answer samples against the
+*previous* answer -- and every atomic in the programs of the time was preceded by a stall that
+left its address on `daddr` for an extra tick, so the stale answer happened to be the word at
+the right address. `CircuitHdlTest/Riscv/Pipelined.lean` has three phases a tick now, as
+`CircuitHdlTest/Riscv.lean` already did; the paragraph claiming two were enough is replaced by
+the history. **A claim of the form "none of this depends on an input" expires when an
+instruction is added**, and nothing rechecks it.
+
+#### Five test modules, and why
+
+Two designs and five test modules, which is more than the one-test-module-per-source-module
+rule allows and for `CircuitHdlTest/Fifo/ShiftDesigns.lean`'s reason: two modules build
+concurrently only if neither imports the other, so anything two results share has to come out
+into a module that runs nothing.
+
+| | runs |
+|---|---|
+| `Riscv/SuperscalarDrive.lean` | nothing -- the driver, the programs and their budgets |
+| `Riscv/Issue.lean` | the policy survey and the fourteen mutations of the policy |
+| `Riscv/Superscalar.lean` | eleven programs on the evaluator, the IPC line, the controls |
+| `Riscv/SuperscalarNetlist.lean` | the same eleven under `Veir.Netlist` |
+| `Riscv/MemoryOrderSuperscalar.lean` | the 256- and 64-member memory families |
+
+Serially under `taskset -c 12`: `Issue.lean` 70.9 s, `Superscalar.lean` 68.2 s,
+`MemoryOrderSuperscalar.lean` 61.8 s, `SuperscalarNetlist.lean` 16.7 s,
+`SuperscalarDrive.lean` 10.1 s, and the two designs 11.3 s and 8.5 s. All inside the
+per-module budget. The netlist half is cheap enough to have stayed with the evaluator half;
+it is separate so that the memory families can import the driver without waiting for either.
 
 ### Reaching past veir to the Sail model
 

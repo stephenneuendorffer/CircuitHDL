@@ -187,12 +187,49 @@ def pCasAlias : List (BitVec 32) :=
     addi 1 0 0x48, amocas 0 4 1,
     ld 5 1 0 ]
 
+/-- Two stores and two loads at two addresses, arranged so that **three memory operations fall
+in one three-wide group**. The five-stage core cannot tell this program from any other; the
+three-issue core issues one memory operation per group and this is what makes it do so.
+
+Measured, and the reason this program exists: none of the nine above has two memory operations
+within three instructions, so the three-issue core's one-memory-operation rule could be deleted
+without any of them noticing -- the `noMemLimit` control was `CLEAN` before this existed, which
+is the same way `fwdPriority` and `noLoadUse` were found worthless before `pFwdPriority` and
+`pLoadUse` did.
+
+The two stores write different addresses and the two loads read them back separately, so a lost
+store shows in memory and a load answered from the other address shows in a register. -/
+def pMemPair : List (BitVec 32) :=
+  [ addi 1 0 0x40, addi 2 0 11, addi 3 0 22,
+    sd 1 2 0, sd 1 3 8, ld 4 1 0, ld 5 1 8 ]
+
+/-- A compare-and-swap that reaches a slot other than slot 0, which the three-issue core
+refuses and which nothing else here produces.
+
+The filler is the point rather than an accident. An atomic's comparand is read from its
+destination register, and the core's comparand interlock holds the atomic in ID while anything
+in flight writes that register -- so an atomic only reaches a non-zero slot when its comparand
+was written at least four groups earlier. Thirteen instructions is the shortest arrangement
+that puts one there: `x3` is written by the first instruction of group 0 and the atomic is the
+second slot of group 4.
+
+With the slot rule the atomic ends the group and starts the next one in slot 0. Without it, the
+atomic issues in slot 1 and the comparand read -- which exists only for slot 0 -- hands it
+whatever slot 0's destination register held, so the swap compares 90 against 9 and declines. -/
+def pCasSlot : List (BitVec 32) :=
+  [ addi 3 0 0x5A, addi 4 0 0x7B, addi 1 0 0x40,
+    sd 1 3 0, addi 5 0 1, addi 6 0 2,
+    addi 7 0 3, addi 8 0 4, addi 9 0 5,
+    addi 10 0 6, addi 11 0 7, addi 12 0 8,
+    addi 13 0 9, amocas 3 4 1, ld 14 1 0 ]
+
 /-- Each program with a name and a tick count that carries it past its last instruction. -/
 def programs : List (String × List (BitVec 32) × Nat) :=
   [ ("arith", pArith, 23), ("loop", pLoop, 20), ("jump", pJump, 12),
     ("mem", pMem, 11), ("branch", pBranch, 14),
     ("loaduse", pLoadUse, 9), ("fwdpri", pFwdPriority, 7),
-    ("cas", pCas, 11), ("casalias", pCasAlias, 11) ]
+    ("cas", pCas, 11), ("casalias", pCasAlias, 11),
+    ("mempair", pMemPair, 8), ("casslot", pCasSlot, 16) ]
 
 
 end RiscvPrograms
