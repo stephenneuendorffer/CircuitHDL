@@ -257,6 +257,82 @@ def Holds (σ : State) (x : Name) (w : Nat) : Prop :=
     (σ.set x v).Holds y w ↔ σ.Holds y w := by
   simp [State.Holds, h]
 
+
+/-! ### Conformance: a state matching a module's declarations
+
+`Holds` says one signal has one width; `Conforms` says a whole declaration list does. It is
+what a proof about a design should carry instead of one `Holds` per wire -- the divider's step
+lemma needed thirteen of them before this existed.
+
+Structural rather than a quantifier over the list, so unfolding leaves one `Holds` per
+declaration for `simp` to discharge rather than an instantiation to guess. -/
+
+
+/-- `σ` conforms to a declaration list: every name present at its declared width. Structural,
+so unfolding it leaves one `Holds` per declaration rather than a quantifier to instantiate. -/
+def Conforms (σ : State) : List (Name × Nat) → Prop
+  | [] => True
+  | (x, w) :: rest => σ.Holds x w ∧ σ.Conforms rest
+
+@[simp] theorem conforms_nil (σ : State) : σ.Conforms [] := trivial
+@[simp] theorem conforms_cons (σ : State) (x : Name) (w : Nat) (rest : List (Name × Nat)) :
+    σ.Conforms ((x, w) :: rest) ↔ σ.Holds x w ∧ σ.Conforms rest := Iff.rfl
+
+/-- A signal has one width. Two `Holds` for the same name agree, which is what lets a write
+of the declared width preserve every other declaration. -/
+theorem Holds_unique (σ : State) (x : Name) (w₁ w₂ : Nat)
+    (h₁ : σ.Holds x w₁) (h₂ : σ.Holds x w₂) : w₁ = w₂ := by
+  obtain ⟨b₁, e₁⟩ := h₁
+  obtain ⟨b₂, e₂⟩ := h₂
+  rw [e₁] at e₂
+  have e : Value.mk w₁ b₁ = Value.mk w₂ b₂ := by injection e₂
+  exact congrArg Value.width e
+
+/-- Writing a signal at the width it already holds preserves conformance -- which is exactly
+the condition `setChecked` enforces, so a settle preserves it for free. -/
+theorem Conforms_set (σ : State) (ds : List (Name × Nat)) (x : Name) (w : Nat) (b : BitVec w)
+    (hx : σ.Holds x w) (h : σ.Conforms ds) : (σ.set x (Value.mk w b)).Conforms ds := by
+  induction ds with
+  | nil => trivial
+  | cons d rest ih =>
+      obtain ⟨y, wy⟩ := d
+      obtain ⟨hy, hrest⟩ := h
+      refine ⟨?_, ih hrest⟩
+      by_cases hyx : y = x
+      · subst hyx
+        have : wy = w := Holds_unique σ y wy w hy hx
+        subst this
+        exact ⟨b, by simp⟩
+      · exact (Holds_set_ne σ x y (Value.mk w b) wy hyx).mpr hy
+
+
+/-- A successful `setChecked` writes at the width the signal already holds -- that is the whole
+of what the check enforces -- so it preserves conformance. -/
+theorem Conforms_setChecked (σ σ' : State) (ds : List (Name × Nat)) (x : Name) (v : Value)
+    (h : σ.setChecked x v = .ok σ') (hc : σ.Conforms ds) : σ'.Conforms ds := by
+  unfold State.setChecked at h
+  cases hget : σ.get? x with
+  | error e => rw [hget] at h; nomatch h
+  | ok old =>
+      rw [hget] at h
+      simp only [Except.bind_ok] at h
+      by_cases hw : old.width = v.width
+      · rw [if_pos hw] at h
+        injection h with h
+        subst h
+        have hx : σ.Holds x v.width := by
+          refine ⟨hw ▸ old.bits, ?_⟩
+          rw [hget]
+          congr 1
+          cases old
+          cases hw
+          rfl
+        have hv : v = Value.mk v.width v.bits := rfl
+        rw [hv]
+        exact Conforms_set σ ds x v.width v.bits hx hc
+      · rw [if_neg hw] at h
+        simp at h
+
 /-- A checked assignment at the declared width is an unchecked one. This is the rewrite that
 turns a blocking block into a chain of `set`s. -/
 @[simp] theorem setChecked_of_holds (σ : State) (x : Name) (w : Nat) (b : BitVec w)
@@ -422,6 +498,55 @@ def Stmt.execBlockingList (σ : State) : List Stmt → Except EvalError State
   | s :: rest => do Stmt.execBlockingList (← Stmt.execBlocking σ s) rest
 
 end
+
+/-! ### A settle preserves conformance
+
+The reason belongs to the language rather than to any design: every blocking write goes through
+`setChecked`, which refuses a width the signal does not already hold. So a design carries the
+invariant for free rather than re-establishing it per signal per tick. -/
+namespace State
+
+/-- One blocking assignment preserves conformance. -/
+theorem Conforms_execBlocking_assign (σ σ' : State) (ds : List (Name × Nat))
+    (x : Name) (e : Expr)
+    (h : Stmt.execBlocking σ (.assign x e) = .ok σ') (hc : σ.Conforms ds) : σ'.Conforms ds := by
+  unfold Stmt.execBlocking at h
+  cases hev : Expr.eval σ e with
+  | error _ => rw [hev] at h; nomatch h
+  | ok v =>
+      rw [hev] at h
+      simp only [Except.bind_ok] at h
+      exact Conforms_setChecked σ σ' ds x v h hc
+
+/-- **A settle preserves conformance**, for a process of scalar assignments. Every write goes
+through `setChecked`, which refuses a width the signal does not already hold, so the invariant
+is maintained by construction rather than by anything a design does. -/
+theorem Conforms_execBlockingList (ds : List (Name × Nat)) :
+    ∀ (stmts : List Stmt), (∀ s ∈ stmts, ∃ x e, s = .assign x e) →
+    ∀ σ σ' : State, Stmt.execBlockingList σ stmts = .ok σ' → σ.Conforms ds → σ'.Conforms ds := by
+  intro stmts
+  induction stmts with
+  | nil =>
+      intro _ σ σ' h hc
+      simp only [Stmt.execBlockingList] at h
+      injection h with h
+      subst h
+      exact hc
+  | cons s rest ih =>
+      intro hall σ σ' h hc
+      obtain ⟨x, e, rfl⟩ := hall s (List.mem_cons_self ..)
+      simp only [Stmt.execBlockingList] at h
+      cases hstep : Stmt.execBlocking σ (.assign x e) with
+      | error _ => rw [hstep] at h; nomatch h
+      | ok σ1 =>
+          rw [hstep] at h
+          simp only [Except.bind_ok] at h
+          exact ih (fun t ht => hall t (List.mem_cons_of_mem _ ht)) σ1 σ' h
+            (Conforms_execBlocking_assign σ σ1 ds x e hstep hc)
+
+end State
+
+
 
 /-- Write one value of a multi-valued cell into `pending`.
 
