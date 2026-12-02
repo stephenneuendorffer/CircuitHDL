@@ -2123,7 +2123,7 @@ Three things cost time and will again:
   the goal spells it is the other way in.
 
 **The baseline admits loads, and that took two predicates rather than one.** `tame` is a
-property of one instruction and the load-use interlock is a relation between two, so no
+property of one instruction and the load-use interlock is a relation between two, so a
 predicate over stream entries is unable to exclude the interlock whatever its form:
 `noUseAfterLoad` is the condition on *adjacent* entries and `pairs` is the sequence
 `noUseAfterLoad` ranges over. That sequence starts inside the machine -- the first cycle
@@ -2141,7 +2141,7 @@ columns per program rather than a verdict; the converse it displays is a fact ab
 program set and not part of the theorem.
 
 **The two controls fail in different places and that is the point.** Restoring `!i.isLoad` to
-`tame` leaves the theorem true and reddens three rows of the report, so the report is what
+`tame` leaves the theorem true and falsifies three rows of the report, so the report is what
 notices a hypothesis that is merely too strong. Making `pairOk` vacuous makes the theorem
 *false*, and the library fails to build at `loadUse_of_pairs`, so a hypothesis that is too
 weak is caught by the proof and never reaches the report. Both measured -- and the first of
@@ -2149,36 +2149,64 @@ them only works because the three `tame_*` projections refute the negation rathe
 indexing into the conjunction. Written the obvious way (`exact h.1.1`) they fail to elaborate
 the moment a clause is added to `tame`, which turns a measurement into a build error.
 
-**Two of the three theorems remain.** The lower bound is false without a fuel hypothesis and
-with one needs the four-cycle drain to hold through stalls. Monotonicity in hazards is not yet
-*statable* here -- it needs an ordering on streams the model respects, and there is no
-candidate.
+#### The floor, and a hypothesis that turned out to be unnecessary
 
-Serially under `taskset -c 12`, two readings agreeing to 3%: **85.3 s** and **83.1 s** for
-`CircuitHdlTest/Riscv/PipeTiming.lean`. The pair recorded for the version before loads were
-admitted was 89.1 s and 90.6 s, and the difference is unexplained rather than attributed: what
-this patch adds to that module is fifteen model runs, which are milliseconds against the
-design runs dominating it. The module read 58.7 s over nine programs and 53.8 s before the
-driver gained its third phase; the six added programs are the rest, two of them division runs
-of 139 and 85 ticks on the design side. The measured side is hoisted out of the per-mutation
-loop -- fifteen runs of the design rather than ninety.
+`run_lower` says **every** stream retires instruction `j` at tick `j + 4` or later, so the
+hazard-free baseline is the model's floor rather than one of its cases, and `run_tame_tight`
+says a hazard-free stream reaches it. Kernel-only, and pinned with `#print axioms` in the test
+module alongside `run_tame` and `run_stable`.
+
+**It needed no fuel hypothesis, where this file recorded that it could not be stated without
+one.** A claim about `cycles` does need the budget `run_stable` exists for, since too small a
+budget returns a prefix and the total is then anything at all. A bound on each retirement the
+run *reports* holds of whatever prefix the run reached. Stating the result per instruction
+rather than as a total is the same move that kept `run_tame` free of `getLast?` reasoning, and
+it is worth trying before accepting a hypothesis as necessary.
+
+The invariant is the fill read backwards -- an instruction in ID at tick `t` carries an index
+of at most `t - 1`, one in EX at most `t - 2`, and so on to MEM/WB at `t - 4`, which is the
+retirement bound -- with `StreamInTime` carrying the same fact for the instructions still
+outside the machine. **Every stall weakens it rather than threatening it**, so the proof's
+only case analysis is `step`'s own four branches and `StreamInTime.mono` is the one lemma
+doing the weakening.
+
+**The floor is attained by all fifteen programs, not only the six that are hazard-free**, and
+that is what the bound is about: a program's first instruction is fetched on cycle 0 with
+nothing ahead of it, so it retires at `0 + 4` whatever follows. `run_lower` is a theorem about
+the fill rather than about throughput. `slackReport` pins the least `t - k` over every
+retirement of every program at 4, with a stream led by a division as the control -- the one
+way an instruction is held back before anything has retired -- reading 69 against the floor's
+4. Shortening the pipeline by a stage (`mw := st.de` in `step`'s fourth branch) fails to
+elaborate at `step_measure`, `step_tame` and `inTime_step` rather than falsifying a report.
+Measured.
+
+**One of the three theorems remains.** Monotonicity in hazards is not yet *statable* here --
+it needs an ordering on streams the model respects, and there is no candidate.
+
+Serially under `taskset -c 12`, two readings agreeing to 0.5%: **87.2 s** and **87.6 s** for
+`CircuitHdlTest/Riscv/PipeTiming.lean`. The module read 58.7 s over nine programs and 53.8 s
+before the driver gained its third phase; the six added programs are the rest, two of them
+division runs of 139 and 85 ticks on the design side. The measured side is hoisted out of the
+per-mutation loop -- fifteen runs of the design rather than ninety.
 
 **The 9.0 s this file recorded for the model is not a figure `scripts/profile.sh` produces**,
-and the series says it never was. Four versions of `CircuitHdl/Examples/Riscv/PipeTiming.lean`
-measured in one sitting by one method:
+and the series says it never was. Five versions of `CircuitHdl/Examples/Riscv/PipeTiming.lean`
+measured by one method, the first four in one sitting:
 
 | | |
 |---|---|
 | before any theorems | 26.4 s |
 | with the fuel lemmas | 33.2 s |
 | with the hazard-free baseline | 40.5 s |
-| with loads admitted | **42.5 s** |
+| with loads admitted | 42.5 s |
+| with the lower bound | **54.1 s**, 54.6 s |
 
 A file holding `import CircuitHdl.Core` alone reads **7.0 s**, so the floor here is well under
 the 12.2 s the blur section records -- this model imports neither VeIR nor the rest of the
-package. Of what remains, `simp` is 24.6 s, almost all of it in the sixteen-way `cases` the
-drain and shift proofs end on. The module is inside the per-module budget, and the reason to
-revisit the arrangement is a fifth row in that table rather than the fourth.
+package. Of what remains, `simp` dominates, almost all of it in the sixteen-way `cases` the
+drain and shift proofs end on; it was 24.6 s of the 42.5 s reading. The module is inside the
+per-module budget, and the reason to revisit the arrangement is a sixth row in that table
+rather than the fifth.
 
 ### What the processor owes a memory model
 

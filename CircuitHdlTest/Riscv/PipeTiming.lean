@@ -216,6 +216,64 @@ programs reaching it: 6
 #guard_msgs in
 #eval IO.println baselineReach
 
+/-! ### What the floor is a statement about
+
+`PipeTiming.run_lower` says every retirement of every stream lands at least four ticks past
+the instruction's own index, so the hazard-free baseline is the model's floor rather than one
+of its cases. A bound nothing attains would read as more than it says; `run_tame_tight`
+settles attainment symbolically for a hazard-free stream, and the line below measures it over
+the programs.
+
+**Every one of the fifteen attains the floor**, not only the six that are hazard-free. The
+first instruction of a program is fetched on cycle 0 and has nothing in front of it to wait
+for, so its retirement is at `0 + 4` whatever the rest of the program does. The lower bound is
+therefore a statement about the *fill*, and this line is what says so -- it would move if a
+word took two cycles to reach IF/ID, or if a program acquired a stall ahead of its first
+retirement. -/
+
+/-- The least `t - k` over a run: how close to the floor the fastest retirement comes. -/
+private def leastSlack (strm : List TimedInstr) : Nat :=
+  ((PipeTiming.run strm (fuelFor strm)).map fun x => x.2 - x.1).foldl Nat.min 999
+
+/-- A division in the very first slot, which is the one way an instruction can be held back
+before anything has retired: the divider claims EX on the cycle the instruction enters it,
+sixty-six cycles before the first retirement. -/
+private def pLeadingDiv : List (BitVec 32) := [divuR 4 1 2, addi 5 0 1]
+
+private def slackReport : String :=
+  let rows := runs.map fun (n, p, i, _) => (n, leastSlack (stream p i))
+  let least := (rows.map Prod.snd).foldl Nat.min 999
+  s!"least slack over every retirement: {least}\n" ++
+    s!"programs attaining it: {(rows.filter (·.2 == least)).length} of {rows.length}\n" ++
+    s!"a stream led by a division: {leastSlack (stream pLeadingDiv 2)}"
+
+/--
+info: least slack over every retirement: 4
+programs attaining it: 15 of 15
+a stream led by a division: 69
+-/
+#guard_msgs in
+#eval IO.println slackReport
+
+/-! ### Trust
+
+Four results about the model, none of which executes a design, so each should rest on the
+kernel alone. `AGENTS.md` asks for that to be checked rather than stated, and the check is
+cheap: a tactic reaching for `Decidable` instances or a `native_decide` creeping in would
+show up here and nowhere else. -/
+
+/-- info: 'CircuitHdl.PipeTiming.run_tame' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs(whitespace := lax) in #print axioms PipeTiming.run_tame
+
+/-- info: 'CircuitHdl.PipeTiming.run_tame_tight' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs(whitespace := lax) in #print axioms PipeTiming.run_tame_tight
+
+/-- info: 'CircuitHdl.PipeTiming.run_lower' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs(whitespace := lax) in #print axioms PipeTiming.run_lower
+
+/-- info: 'CircuitHdl.PipeTiming.run_stable' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs(whitespace := lax) in #print axioms PipeTiming.run_stable
+
 /-! ### Controls
 
 A timing model wrong in the same direction as the design is indistinguishable from a correct

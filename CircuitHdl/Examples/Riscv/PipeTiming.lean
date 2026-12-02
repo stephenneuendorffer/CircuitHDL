@@ -638,6 +638,186 @@ theorem run_tame (strm : List TimedInstr) (f : Nat)
     rw [noUseAfterLoad_none_cons, noUseAfterLoad_none_cons]
     exact hlu
 
+/-! ### Nothing retires sooner than the baseline
+
+`run_tame` says a hazard-free stream retires instruction `j` at tick `j + 4`. `run_lower` says
+**every** stream retires instruction `j` at tick `j + 4` or later, so the baseline is the
+model's floor rather than one of its cases, and `run_tame_tight` is the two put together.
+
+**The per-instruction form is what makes the bound unconditional**, and this file recorded the
+opposite before the proof was attempted. A statement about `cycles` does need the fuel
+hypothesis `run_stable` exists for, since a budget too small returns a prefix and the total is
+then anything at all. A bound on each retirement the run *reports* holds of whatever prefix the
+run reached, so `run_lower` stands without one.
+
+The invariant is the fill read backwards. An instruction in ID at tick `t` entered the machine
+at tick `t - 1` at the earliest, so its index is at most `t - 1`; one in EX is at most `t - 2`,
+and so on to MEM/WB at `t - 4`, which is the retirement bound. `StreamInTime` is the same fact
+for the instructions still outside the machine.
+
+**Every stall weakens the invariant rather than threatening it**, so the proof's only case
+analysis is `step`'s own four branches. An instruction held back arrives later than the bound
+requires, and `StreamInTime.mono` is the one lemma saying so. -/
+
+/-- The stream has not run ahead of the clock: entry `i` of what remains carries an index of
+at most `t + i`. The front end takes at most one word a cycle, so instruction `k` is still
+outside the machine at tick `t` only when `k` is within reach of `t`. -/
+def StreamInTime (t : Nat) : List (TimedInstr × Nat) → Prop
+  | [] => True
+  | x :: xs => x.2 ≤ t ∧ StreamInTime (t + 1) xs
+
+/-- A later tick is a weaker claim, which is what every stall needs. -/
+theorem StreamInTime.mono {t t' : Nat} {l : List (TimedInstr × Nat)}
+    (h : StreamInTime t l) (ht : t ≤ t') : StreamInTime t' l := by
+  induction l generalizing t t' with
+  | nil => trivial
+  | cons x xs ih => exact ⟨Nat.le_trans h.1 ht, ih h.2 (Nat.succ_le_succ ht)⟩
+
+/-- The power-up stream satisfies the condition exactly: entry `i` carries index `i`. -/
+theorem streamInTime_zipIdx (l : List TimedInstr) (n : Nat) :
+    StreamInTime n (l.zipIdx n) := by
+  induction l generalizing n with
+  | nil => trivial
+  | cons a l ih => exact ⟨Nat.le_refl n, ih (n + 1)⟩
+
+/-- Each stage's occupant is as far along as the fill allows, and the stream behind the stages
+has not run ahead. The four clauses are the fill read backwards -- MEM/WB at `t - 4` is the
+retirement bound, and the three earlier stages are what make the claim inductive. -/
+structure InTime (t : Nat) (st : PipeTiming) (rest : List (TimedInstr × Nat)) : Prop where
+  fd : ∀ x, st.fd = some x → x.1 + 1 ≤ t
+  de : ∀ x, st.de = some x → x.1 + 2 ≤ t
+  em : ∀ x, st.em = some x → x.1 + 3 ≤ t
+  mw : ∀ x, st.mw = some x → x.1 + 4 ≤ t
+  stream : StreamInTime t rest
+
+/-- One cycle preserves the invariant, in all four of `step`'s branches. A stall leaves a stage
+where it was while the tick advances, which weakens the clause rather than threatening it. -/
+theorem inTime_step (t : Nat) (st : PipeTiming) (rest : List (TimedInstr × Nat))
+    (h : InTime t st rest) :
+    InTime (t + 1)
+      (st.step (rest.head?.map fun x => match x with | (i, k) => (k, i))).2.1
+      (if (st.step (rest.head?.map fun x => match x with | (i, k) => (k, i))).2.2
+        && !rest.isEmpty then rest.tail else rest) := by
+  have hfd := h.fd; have hde := h.de; have hem := h.em; have hmm := h.mw
+  have hst := h.stream
+  have hmono : StreamInTime (t + 1) rest := hst.mono (Nat.le_succ t)
+  cases rest with
+  | nil =>
+    simp only [List.head?_nil, Option.map_none, List.isEmpty_nil, Bool.not_true,
+      Bool.and_false]
+    unfold step
+    split
+    · exact ⟨fun x hx => Nat.le_succ_of_le (hfd x hx), fun x hx => Nat.le_succ_of_le (hde x hx),
+        fun x hx => Nat.le_succ_of_le (hem x hx), by simp, trivial⟩
+    · split
+      · exact ⟨fun x hx => Nat.le_succ_of_le (hfd x hx), fun x hx => Nat.le_succ_of_le (hde x hx),
+          by simp, fun x hx => Nat.succ_le_succ (hem x hx), trivial⟩
+      · split
+        · exact ⟨fun x hx => Nat.le_succ_of_le (hfd x hx), by simp,
+            fun x hx => Nat.succ_le_succ (hde x hx),
+            fun x hx => Nat.succ_le_succ (hem x hx), trivial⟩
+        · exact ⟨by simp, fun x hx => Nat.succ_le_succ (hfd x hx),
+            fun x hx => Nat.succ_le_succ (hde x hx),
+            fun x hx => Nat.succ_le_succ (hem x hx), trivial⟩
+  | cons y ys =>
+    unfold step
+    split
+    · exact ⟨fun x hx => Nat.le_succ_of_le (hfd x hx), fun x hx => Nat.le_succ_of_le (hde x hx),
+        fun x hx => Nat.le_succ_of_le (hem x hx), by simp, by simpa using hmono⟩
+    · split
+      · exact ⟨fun x hx => Nat.le_succ_of_le (hfd x hx), fun x hx => Nat.le_succ_of_le (hde x hx),
+          by simp, fun x hx => Nat.succ_le_succ (hem x hx), by simpa using hmono⟩
+      · split
+        · exact ⟨fun x hx => Nat.le_succ_of_le (hfd x hx), by simp,
+            fun x hx => Nat.succ_le_succ (hde x hx),
+            fun x hx => Nat.succ_le_succ (hem x hx), by simpa using hmono⟩
+        · split <;> split <;>
+            refine ⟨?_, fun x hx => Nat.succ_le_succ (hfd x hx),
+              fun x hx => Nat.succ_le_succ (hde x hx),
+              fun x hx => Nat.succ_le_succ (hem x hx), ?_⟩ <;>
+            simp_all [StreamInTime]
+
+/-- Whatever else a cycle does, the instruction it reports is the one in MEM/WB. -/
+theorem step_retiring (st : PipeTiming) (next : Option (Nat × TimedInstr)) :
+    (st.step next).1 = st.mw := by
+  unfold step; repeat' split
+  all_goals rfl
+
+/-- **The lower bound, from any state satisfying the invariant.** Every retirement the run
+reports is at least four ticks past the instruction's index. -/
+theorem go_lower (st : PipeTiming) (rest : List (TimedInstr × Nat)) (tick f : Nat)
+    (h : InTime tick st rest) {k t : Nat} (hm : (k, t) ∈ run.go st rest tick f) :
+    k + 4 ≤ t := by
+  induction f generalizing st rest tick with
+  | zero => simp [run.go] at hm
+  | succ n ih =>
+    unfold run.go at hm
+    cases hs : st.step (Option.map (fun x => match x with | (i, k) => (k, i)) rest.head?) with
+    | mk retiring p =>
+      cases p with
+      | mk st' consumed =>
+        have hr : retiring = st.mw := by
+          have := step_retiring st (Option.map (fun x => match x with | (i, k) => (k, i))
+            rest.head?)
+          rw [hs] at this; exact this
+        have hstep := inTime_step tick st rest h
+        rw [hs] at hstep
+        simp only [hs] at hm
+        cases hret : retiring with
+        | none =>
+          rw [hret] at hm
+          simp only at hm
+          split at hm
+          · simp at hm
+          · simp only [List.nil_append] at hm
+            exact ih st' _ (tick + 1) hstep hm
+        | some kv =>
+          rw [hret] at hm
+          simp only at hm
+          have hk : kv.1 + 4 ≤ tick := h.mw kv (by rw [← hr, hret])
+          split at hm
+          · simp at hm
+            obtain ⟨h1, h2⟩ := hm
+            subst h1; subst h2; exact hk
+          · rw [List.singleton_append, List.mem_cons] at hm
+            rcases hm with hm | hm
+            · injection hm with h1 h2
+              subst h1; subst h2; exact hk
+            · exact ih st' _ (tick + 1) hstep hm
+
+/-- **No stream beats the baseline.** From the power-up state, instruction `j` retires at tick
+`j + 4` at the earliest, whatever the stream contains -- and without any hypothesis on fuel,
+since a budget too small returns a prefix of a run whose every entry already obeys the bound. -/
+theorem run_lower (strm : List TimedInstr) (f : Nat) {k t : Nat}
+    (hm : (k, t) ∈ run strm f) : k + 4 ≤ t :=
+  go_lower {} strm.zipIdx 0 f
+    ⟨by simp, by simp, by simp, by simp, streamInTime_zipIdx strm 0⟩ hm
+
+/-- A drain order that is the stream itself, read off at a constant offset. -/
+theorem mem_ticksOf_zipIdx : ∀ (l : List TimedInstr) (n t0 : Nat), t0 = n + 4 →
+    ∀ {k t : Nat}, (k, t) ∈ ticksOf ((l.zipIdx n).map (fun x => some x.2)) t0 → t = k + 4 := by
+  intro l
+  induction l with
+  | nil => intro n t0 _ k t hm; simp [ticksOf] at hm
+  | cons a l ih =>
+    intro n t0 hc k t hm
+    rw [List.zipIdx_cons, List.map_cons, ticksOf, List.mem_cons] at hm
+    rcases hm with hm | hm
+    · injection hm with h1 h2; subst h1; subst h2; exact hc
+    · exact ih (n + 1) (t0 + 1) (by omega) hm
+
+/-- **The baseline is tight.** A hazard-free stream retires instruction `j` at exactly `j + 4`,
+which `run_lower` has just said is the earliest any stream manages. The two together are the
+statement that this model's floor is reached rather than approached. -/
+theorem run_tame_tight (strm : List TimedInstr) (f : Nat)
+    (h : ∀ i ∈ strm, tame i) (hlu : noUseAfterLoad (strm.map some))
+    (hf : strm.length + 4 ≤ f) {k t : Nat} (hm : (k, t) ∈ run strm f) : t = k + 4 := by
+  rw [run_tame strm f h hlu hf] at hm
+  rw [drainOrder] at hm
+  simp only [List.cons_append, List.nil_append] at hm
+  exact mem_ticksOf_zipIdx strm 0 4 rfl hm
+
+
 end PipeTiming
 
 end CircuitHdl
