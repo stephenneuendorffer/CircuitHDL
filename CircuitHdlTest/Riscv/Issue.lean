@@ -507,29 +507,33 @@ module! riscvIssueBent #[(bug : IssueBug)]
   }
 
   wire luHit[3] : 1;
-  for k < 3 {
-    assign luHit[k] = 0;
-    if noLoadUse?(bug) {
-    } else {
-      for j < 3 {
-        assign luHit[k] = luHit[k]
-          | (de_valid[j] & de_isLoad[j] & (de_rd[j] != 0)
-             & ((de_rd[j] == id_rs1[k]) | (de_rd[j] == id_rs2[k])));
+  always_comb {
+    for k < 3 {
+      luHit[k] = 0;
+      if noLoadUse?(bug) {
+      } else {
+        for j < 3 {
+          luHit[k] = luHit[k]
+            | (de_valid[j] & de_isLoad[j] & (de_rd[j] != 0)
+               & ((de_rd[j] == id_rs1[k]) | (de_rd[j] == id_rs2[k])));
+        }
       }
     }
   }
 
   wire casWait[3] : 1;
-  for k < 3 {
-    assign casWait[k] = 0;
-    if noCasWait?(bug) {
-    } else {
-      for j < 3 {
-        assign casWait[k] = casWait[k]
-          | (id_isCas[k] & (id_rd[k] != 0)
-             & ( (deLive[j] & (de_rd[j] == id_rd[k]))
-               | (emLive[j] & (em_rd[j] == id_rd[k]))
-               | (mwLive[j] & (mw_rd[j] == id_rd[k])) ));
+  always_comb {
+    for k < 3 {
+      casWait[k] = 0;
+      if noCasWait?(bug) {
+      } else {
+        for j < 3 {
+          casWait[k] = casWait[k]
+            | (id_isCas[k] & (id_rd[k] != 0)
+               & ( (deLive[j] & (de_rd[j] == id_rd[k]))
+                 | (emLive[j] & (em_rd[j] == id_rd[k]))
+                 | (mwLive[j] & (mw_rd[j] == id_rd[k])) ));
+        }
       }
     }
   }
@@ -559,66 +563,68 @@ module! riscvIssueBent #[(bug : IssueBug)]
   -- Five spellings of the priority chain, because the four mutations of it are mutations of
   -- its *shape*. Gating a live signal would be one site rather than five and would also
   -- silence the comparand interlock, which reads the same wires.
-  if noFwdEX?(bug) {
-    for k < 3 {
-      assign fwdA[k] = 0;
-      assign fwdB[k] = 0;
-      for j < 3 {
-        assign fwdA[k] = (mwLive[j] & (mw_rd[j] == de_rs1[k])) ? (4 + j) : fwdA[k];
-        assign fwdB[k] = (mwLive[j] & (mw_rd[j] == de_rs2[k])) ? (4 + j) : fwdB[k];
-      }
-    }
-  } else {
-    if noFwdMEM?(bug) {
+  always_comb {
+    if noFwdEX?(bug) {
       for k < 3 {
-        assign fwdA[k] = 0;
-        assign fwdB[k] = 0;
+        fwdA[k] = 0;
+        fwdB[k] = 0;
         for j < 3 {
-          assign fwdA[k] = (emLive[j] & (em_rd[j] == de_rs1[k])) ? (1 + j) : fwdA[k];
-          assign fwdB[k] = (emLive[j] & (em_rd[j] == de_rs2[k])) ? (1 + j) : fwdB[k];
+          fwdA[k] = (mwLive[j] & (mw_rd[j] == de_rs1[k])) ? (4 + j) : fwdA[k];
+          fwdB[k] = (mwLive[j] & (mw_rd[j] == de_rs2[k])) ? (4 + j) : fwdB[k];
         }
       }
     } else {
-      if fwdStage?(bug) {
-        -- EX/MEM written first, so a MEM/WB match overwrites it and the older stage wins.
+      if noFwdMEM?(bug) {
         for k < 3 {
-          assign fwdA[k] = 0;
-          assign fwdB[k] = 0;
+          fwdA[k] = 0;
+          fwdB[k] = 0;
           for j < 3 {
-            assign fwdA[k] = (emLive[j] & (em_rd[j] == de_rs1[k])) ? (1 + j) : fwdA[k];
-            assign fwdB[k] = (emLive[j] & (em_rd[j] == de_rs2[k])) ? (1 + j) : fwdB[k];
-          }
-          for j < 3 {
-            assign fwdA[k] = (mwLive[j] & (mw_rd[j] == de_rs1[k])) ? (4 + j) : fwdA[k];
-            assign fwdB[k] = (mwLive[j] & (mw_rd[j] == de_rs2[k])) ? (4 + j) : fwdB[k];
+            fwdA[k] = (emLive[j] & (em_rd[j] == de_rs1[k])) ? (1 + j) : fwdA[k];
+            fwdB[k] = (emLive[j] & (em_rd[j] == de_rs2[k])) ? (1 + j) : fwdB[k];
           }
         }
       } else {
-        if fwdSlot?(bug) {
-          -- Slots written youngest first within each stage, so the oldest wins.
+        if fwdStage?(bug) {
+          -- EX/MEM written first, so a MEM/WB match overwrites it and the older stage wins.
           for k < 3 {
-            assign fwdA[k] = 0;
-            assign fwdB[k] = 0;
+            fwdA[k] = 0;
+            fwdB[k] = 0;
             for j < 3 {
-              assign fwdA[k] = (mwLive[2 - j] & (mw_rd[2 - j] == de_rs1[k])) ? (6 - j) : fwdA[k];
-              assign fwdB[k] = (mwLive[2 - j] & (mw_rd[2 - j] == de_rs2[k])) ? (6 - j) : fwdB[k];
+              fwdA[k] = (emLive[j] & (em_rd[j] == de_rs1[k])) ? (1 + j) : fwdA[k];
+              fwdB[k] = (emLive[j] & (em_rd[j] == de_rs2[k])) ? (1 + j) : fwdB[k];
             }
             for j < 3 {
-              assign fwdA[k] = (emLive[2 - j] & (em_rd[2 - j] == de_rs1[k])) ? (3 - j) : fwdA[k];
-              assign fwdB[k] = (emLive[2 - j] & (em_rd[2 - j] == de_rs2[k])) ? (3 - j) : fwdB[k];
+              fwdA[k] = (mwLive[j] & (mw_rd[j] == de_rs1[k])) ? (4 + j) : fwdA[k];
+              fwdB[k] = (mwLive[j] & (mw_rd[j] == de_rs2[k])) ? (4 + j) : fwdB[k];
             }
           }
         } else {
-          for k < 3 {
-            assign fwdA[k] = 0;
-            assign fwdB[k] = 0;
-            for j < 3 {
-              assign fwdA[k] = (mwLive[j] & (mw_rd[j] == de_rs1[k])) ? (4 + j) : fwdA[k];
-              assign fwdB[k] = (mwLive[j] & (mw_rd[j] == de_rs2[k])) ? (4 + j) : fwdB[k];
+          if fwdSlot?(bug) {
+            -- Slots written youngest first within each stage, so the oldest wins.
+            for k < 3 {
+              fwdA[k] = 0;
+              fwdB[k] = 0;
+              for j < 3 {
+                fwdA[k] = (mwLive[2 - j] & (mw_rd[2 - j] == de_rs1[k])) ? (6 - j) : fwdA[k];
+                fwdB[k] = (mwLive[2 - j] & (mw_rd[2 - j] == de_rs2[k])) ? (6 - j) : fwdB[k];
+              }
+              for j < 3 {
+                fwdA[k] = (emLive[2 - j] & (em_rd[2 - j] == de_rs1[k])) ? (3 - j) : fwdA[k];
+                fwdB[k] = (emLive[2 - j] & (em_rd[2 - j] == de_rs2[k])) ? (3 - j) : fwdB[k];
+              }
             }
-            for j < 3 {
-              assign fwdA[k] = (emLive[j] & (em_rd[j] == de_rs1[k])) ? (1 + j) : fwdA[k];
-              assign fwdB[k] = (emLive[j] & (em_rd[j] == de_rs2[k])) ? (1 + j) : fwdB[k];
+          } else {
+            for k < 3 {
+              fwdA[k] = 0;
+              fwdB[k] = 0;
+              for j < 3 {
+                fwdA[k] = (mwLive[j] & (mw_rd[j] == de_rs1[k])) ? (4 + j) : fwdA[k];
+                fwdB[k] = (mwLive[j] & (mw_rd[j] == de_rs2[k])) ? (4 + j) : fwdB[k];
+              }
+              for j < 3 {
+                fwdA[k] = (emLive[j] & (em_rd[j] == de_rs1[k])) ? (1 + j) : fwdA[k];
+                fwdB[k] = (emLive[j] & (em_rd[j] == de_rs2[k])) ? (1 + j) : fwdB[k];
+              }
             }
           }
         }
@@ -626,14 +632,16 @@ module! riscvIssueBent #[(bug : IssueBug)]
     }
   }
 
-  for k < 3 {
-    assign bypA[k] = 0;
-    assign bypB[k] = 0;
-    if noBypass?(bug) {
-    } else {
-      for j < 3 {
-        assign bypA[k] = (mwLive[j] & (mw_rd[j] == id_rs1[k])) ? (1 + j) : bypA[k];
-        assign bypB[k] = (mwLive[j] & (mw_rd[j] == id_rs2[k])) ? (1 + j) : bypB[k];
+  always_comb {
+    for k < 3 {
+      bypA[k] = 0;
+      bypB[k] = 0;
+      if noBypass?(bug) {
+      } else {
+        for j < 3 {
+          bypA[k] = (mwLive[j] & (mw_rd[j] == id_rs1[k])) ? (1 + j) : bypA[k];
+          bypB[k] = (mwLive[j] & (mw_rd[j] == id_rs2[k])) ? (1 + j) : bypB[k];
+        }
       }
     }
   }

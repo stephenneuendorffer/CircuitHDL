@@ -209,7 +209,7 @@ theorem div_num_next (σ : State) (rstv reqv takev sgnv remSelv : BitVec 1) (av 
   obtain ⟨hrst, hreq, htake, hsgn, hremSel, ha, hb, hnum, hrem, hdvsr, hcnt, hbusy, hdone,
           hnegQ, hnegR, hbyZ, hwantR, hdvnd, g1,g2,g3,g4,g5,g6,g7,g8,g9,g10,g11,g12,g13⟩ := h
   simp only [afterTick, divSteps, divEdge, riscvDiv, Module.ofItems, Item.processes,
-             Item.processes.flushPending, List.map_cons, List.map_nil, List.flatten_cons,
+             Item.processes.comb, List.map_cons, List.map_nil, List.flatten_cons,
              List.flatten_nil, List.nil_append, List.cons_append, List.append_nil,
              List.isEmpty_cons, Bool.false_eq_true, ite_false,
              List.filter_cons, List.filter_nil, Process.isSequential,
@@ -240,7 +240,7 @@ theorem div_rem_next (σ : State) (rstv reqv takev sgnv remSelv : BitVec 1) (av 
   obtain ⟨hrst, hreq, htake, hsgn, hremSel, ha, hb, hnum, hrem, hdvsr, hcnt, hbusy, hdone,
           hnegQ, hnegR, hbyZ, hwantR, hdvnd, g1,g2,g3,g4,g5,g6,g7,g8,g9,g10,g11,g12,g13⟩ := h
   simp only [afterTick, divSteps, divEdge, riscvDiv, Module.ofItems, Item.processes,
-             Item.processes.flushPending, List.map_cons, List.map_nil, List.flatten_cons,
+             Item.processes.comb, List.map_cons, List.map_nil, List.flatten_cons,
              List.flatten_nil, List.nil_append, List.cons_append, List.append_nil,
              List.isEmpty_cons, Bool.false_eq_true, ite_false,
              List.filter_cons, List.filter_nil, Process.isSequential,

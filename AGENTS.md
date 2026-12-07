@@ -407,6 +407,91 @@ Things the surface syntax does *not* have, each of which has bitten:
 Instances are flattened by `Module.ofItems`, so the width rules and the semantics never see one —
 `InstInfo` survives only so bindings can be checked.
 
+### One driver per signal
+
+**A loose statement is a process of its own**, an `always_comb { .. }` block is one, an `always`
+block is one, and so is each connection an instance's bindings need. `Module.checkDrivers` refuses
+a signal two processes drive. Repeated assignment is legal only *within* a block -- blocking in
+`always_comb`, last write wins in `always`. Loose statements used to be grouped into one process,
+which made `assign a = 1; assign a = a + b;` legal at module level with blocking meaning.
+
+- **The rule is per element**, by `Signal.overlaps`: SystemVerilog's longest static prefix.
+  Coarsening it to per declaration reddens the mesh, both blurs, `CircuitHdlTest/Circt.lean` and
+  eight `Syntax` checks -- measured. A dynamic-index write claims the whole array.
+- **Of the 22 example designs only `riscvIssue` broke**, and every case was the accumulator
+  idiom -- `luHit`, `casWait`, `fwdA/B`, `bypA/B` -- now in `always_comb` blocks, with
+  `riscvIssueBent` following so `ssBent_ok_is_superscalar` stays `rfl`.
+- **It found a real defect.** `loopInsts` in `CircuitHdlTest/Syntax.lean` bound three instances'
+  outputs to one `z` and `Module.check` passed it; the last instance flattened silently won.
+  `sharedOut` pins the refusal now.
+- **The lowering's `mixedDrive` and `multiplyClocked` are reachable only through arrays now**,
+  and `mixedDrive` only through a hand-built module. For a scalar the single-driver rule reports
+  first. For an array that rule is per element while the lowering decides wire-or-register per
+  declaration, so two elements written from two clocks pass `Module.check` and are refused by the
+  lowering. One combinational element beside a clocked one would be the same story, except that
+  the kind rule below refuses it whichever kind the array is declared. `mixedArrMod` and
+  `twoClockArrMod` in `CircuitHdlTest/Circt.lean` keep both errors reachable; the first gets past
+  the check only because it is written by hand and carries no `declared` stamps.
+- **The check is pairwise over processes, not a `Std.HashMap`**, because a hash map does not
+  reduce in the kernel and `Module.check` is what the "provable for all sizes" ambition targets.
+
+### A `reg` is assigned in `always`, a `wire` in `assign` or `always_comb`
+
+`reg` and `wire` used to build the same declaration. They are `Item.reg` and `Item.wire` now, and
+`Module.checkKinds` refuses a `reg` assigned outside an `always` block and a `wire` assigned
+inside one. Both lower identically -- the lowering still reads a signal's role off how it is
+driven -- so the declaration is a constraint rather than a choice of hardware.
+
+- **The kind travels on the process, not in the module's table.** `Process.declared` is stamped
+  by the module that wrote the statements and renamed with the process when an instance is
+  flattened. Checking a flattened process against the *parent's* table is wrong in both
+  directions: a parent's `wire` bound to an instance's registered output is written by a clocked
+  process after flattening, which is exactly how every mesh link is wired, and an instance's own
+  violation would vanish because the parent never declared `u.r`. Measured: making the check
+  look kinds up in `m.kinds` instead of the stamps reddens `countWire` and `hostsBad` in
+  `CircuitHdlTest/Syntax.lean`.
+- **An output the body does not redeclare is a `wire`.** So an output a clocked block drives is
+  redeclared `reg`, as `counter`'s `q` already was. `Item.kinds` lets a redeclaration replace the
+  default rather than sit beside it.
+- **A port connection is not a clocked assignment**, so an instance output bound to a parent
+  `reg` is `regBoundToOutput` in `InstInfo.check`. That is the one place the rule is about the
+  parent's table, and it is checked separately because the connection process carries no stamp
+  for the parent's target. Turning it off reddens `countReg` alone.
+- **An input is written by nothing inside its module**, and that was already enforced on every
+  route before it was asked for: `Stmt.check` refuses an assignment, element write, dynamic write
+  or array copy into an input, and since a binding becomes a connection process when flattened,
+  an instance output bound to an input was refused as well -- as `assignToInput`, naming neither
+  the instance nor the port. Probed over scalars, array elements, bundle fields both `fwd` and
+  `rev`, and port-array elements. `outputBoundToInput` now reports it at the binding, and
+  `intoInput` and `intoRev` in `CircuitHdlTest/Syntax.lean` redden without it.
+- **Of the 22 example designs only `swapComb` broke**, declaring `reg a` for a signal that is
+  never clocked -- Verilog-2001's `output reg` for an `always @*`, the very conflation the rule
+  exists for. It is two `wire`s in one `always_comb` now.
+- **A hand-built `Module` with no stamps is not kind-checked at all**, since `declared` defaults
+  to `[]`. Everything `module!` builds is stamped; the reference modules in
+  `CircuitHdlTest/Syntax.lean` carry stamps by hand so that `rfl` against the macro holds.
+
+### `assign` is the module-level spelling
+
+Inside `always` and `always_comb` an assignment is `x = e;`, and `assign` exists only at module
+level, where it marks a continuous assignment -- a process of its own. Each spelling is refused
+where the other belongs, by `wrongSpelling` in `CircuitHdl/Syntax.lean`, and
+`SymCtx.inBlock` is what says which side of a block a statement is on.
+
+**The bare forms are lowered by rebuilding the `assign` syntax and calling `elabAssign`**, so the
+two spellings share one elaboration and cannot drift apart; there are four bare rules (scalar,
+indexed, field of an indexed bundle, width-ascribed) matching the four `assign` rules. Every block
+in the repository, Lean and Markdown, was rewritten mechanically: 331 statements in about thirty
+files.
+
+**A hardware `if` is refused outside a block as well**, and a module-level choice is a ternary.
+The refusal sits in `elabAssign`'s `if` case, which only the hardware form reaches: `mkStmtList`
+and `mkItemList` take `if #(..)` and `if f(..)` first, so the generate-time conditional stays legal
+at module level. No design in the repository used a module-level hardware `if`, found by a
+brace-matching scan rather than assumed. `ifOutside` in `CircuitHdlTest/Syntax.lean` pins the
+refusal and reddens when it is disabled; `ifTernary` against `ifComb` checks the two remaining
+spellings agree on all eight inputs.
+
 ## Combinational order, and the loop that used to hide in it
 
 `CircuitHdl/SettleOrder.lean` sorts a module's combinational statements into dependency order, and
@@ -482,9 +567,16 @@ only the sequential meaning blocking assignment gives it. `for` is unrolled by t
 `Stmt` has no loop constructor, so a loop with a carried variable is where a design meets that:
 
 ```
-assign s = 0;
-for i < 2 { assign s = s + v[i]; }
+always_comb {
+  s = 0;
+  for i < 2 { s = s + v[i]; }
+}
 ```
+
+**Only inside one block, now.** A signal has exactly one driving process and a loose statement is
+a process of its own, so the same two lines written loose are refused by `Module.check`. The sort
+still sees a block's statements one at a time, interleaved with the continuous assignments around
+them, which is why everything below still applies -- to the inside of a block.
 
 Each of the three drivers waited for the other two, nothing was ever ready, and `unresolved` came
 back `[sig s]` -- a cycle in a design that has none. **The answer was still right**, the fallback
@@ -580,6 +672,47 @@ the shape where reading a whole state is cheap; `blur` below is the shape where 
 access: `State.get?` is a `List.lookup` and `State.setCell` a `List.map` over the whole state.
 Measured directly -- `shiftFifo 4` and `shiftFifo 16` cost the same per statement to three digits
 while holding 16 against 28 values, so it is the number of *declarations* that matters.
+
+### A testbench reaches a design only through its inputs
+
+`checkDriven` in `CircuitHdl/Semantics.lean` refuses a driven name that is not an input port, and
+`Module.step`, `Module.sim`, `Plan.simOf` and `VeirBridge.sim` all call it before applying
+anything. **Before it every simulator was a backdoor**: each applies the inputs by writing them
+into its state, so a testbench could set a register or a wire. The netlist bridge was the least
+obvious -- `decode` reads registers back out of the state the inputs were applied to, so driving
+a register name set the `seq.firreg`.
+
+- **Two tests depended on it**, both on the swaps. `CircuitHdlTest/Plan.lean` loaded `swapSeq`
+  and `swapComb` by driving `a` and `b`. Once that was refused both evaluators failed alike, and
+  `agrees` reported `ok` -- a refusal on each side reads as agreement. The mismatch control below
+  it went the same way, to `mismatch: ok`. Both run the chain pair through `x` now, and the swap
+  entries run from power-up.
+- `CircuitHdlTest/Semantics.lean` still loads the swaps by building a state with
+  `initState.apply`, which is not a testbench drive and is not refused. It is the only way to
+  give `swapSeq` anything to swap, and the file says so.
+- Disabling the check reddens the refusal pins in `CircuitHdlTest/Semantics.lean` and
+  `CircuitHdlTest/Circt.lean`; nothing else in the suite drove a non-input.
+
+### Order within a block, and `swapComb`
+
+`chainSeq` and `chainComb` in `CircuitHdl/Examples/Swap.lean` are the blocking/non-blocking
+contrast without the swaps' defects, and `CircuitHdlTest/Semantics.lean` runs each with its
+statements reversed. Measured:
+
+- `always`: reversing changes nothing.
+- `always_comb` with no cycle: reversing changes nothing, because `SettleOrder` sorts by
+  dataflow. Settled in source order, bypassing the sort, the reversed `chainComb` gives
+  **exactly `chainSeq`'s trace** -- `b` lags `x` by one tick -- which is what Verilog's textual
+  blocking order would do. That is a real divergence from SystemVerilog, and the one a lint calls
+  read-before-write.
+- `always_comb` around a cycle: reversing `swapComb` changes the answer from `(0, 0)` to `(1, 1)`
+  from `a = 1, b = 0`, because the sort falls back to source order.
+
+**The lowering and the evaluator disagree on `swapComb`.** The lowering reads `b` before anything
+defines it, takes `lookupVal`'s constant-zero fallback, and emits two constant outputs -- the
+printed IR is pinned in `CircuitHdlTest/Circt.lean`. No loop reaches `Veir.Netlist`. The evaluator
+settles to whatever `b` held. They agree from power-up only because both start at zero. This was
+first written up here as "`Veir.Netlist` refuses the loop", which running it disproved.
 
 ### `Sim` carries its own state representation
 

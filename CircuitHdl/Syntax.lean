@@ -21,9 +21,9 @@ The shape we parse:
 ```
 module! counter (clk : 1, rst : 1) -> (q : 8) {
   reg q : 8;
-  always @posedge(clk) {
-    if rst { assign q = 0; }
-    else   { assign q = q + 1; }
+  always @(posedge clk) {
+    if rst { q = 0; }
+    else   { q = q + 1; }
   }
 }
 ```
@@ -222,6 +222,14 @@ syntax "assign" ident ("[" circuit_expr "]")+ "=" circuit_expr ";" : circuit_stm
 /-- Assigning a field of one element of an array port, `assign o[k].valid = ..;`. -/
 syntax "assign" ident "[" circuit_expr "]" "." ident "=" circuit_expr ";" : circuit_stmt
 syntax "assign" ident ":" term:51 "=" circuit_expr ";" : circuit_stmt
+/-- The same four assignments as written **inside** an `always` or `always_comb` block, without
+`assign`: `q = q + 1;`. `assign` marks a continuous assignment, which is a process of its own and
+so exists only at module level -- as in Verilog, where `assign` inside a procedural block is not a
+blocking assignment at all. The macro refuses each spelling where the other belongs. -/
+syntax ident "=" circuit_expr ";" : circuit_stmt
+syntax ident ("[" circuit_expr "]")+ "=" circuit_expr ";" : circuit_stmt
+syntax ident "[" circuit_expr "]" "." ident "=" circuit_expr ";" : circuit_stmt
+syntax ident ":" term:51 "=" circuit_expr ";" : circuit_stmt
 /-- A conditional. `if c { .. } else { .. }` on a signal is hardware -- a mux per assigned signal.
 `if #(cond) { .. } else { .. }` on a Lean `Bool` is **elaboration time**: one arm is built and the
 other does not exist, which is what lets a generated design treat its edges differently from its
@@ -229,7 +237,12 @@ middle.
 
 The arms are `circuit_item*` for the same reason the `for` body is: a static conditional at module
 level has to be able to choose between instances. A hardware `if` rejects anything that is not a
-statement, since there is nowhere to put it. -/
+statement, since there is nowhere to put it.
+
+**A hardware `if` exists only inside a block**, as a procedural `if` does in SystemVerilog. At
+module level a choice between values is `assign x = c ? a : b;`: a continuous assignment drives one
+signal from one expression, and an `if` whose arms are each a continuous assignment would be one
+process spelled as several. The static forms are generate-time and stay legal anywhere. -/
 syntax "if" circuit_expr "{" circuit_item* "}" "else" "{" circuit_item* "}" : circuit_stmt
 /-- A generate loop, `for i < depth { .. }`, meaning `0 ≤ i < depth`.
 
@@ -264,8 +277,9 @@ syntax "wire" ident ":" term ";" : circuit_item
 /-- An array of registers or wires, `reg r[depth] : dw;`.
 
 `count` registers, each independently driven, against the one `seq.firmem` a `memory` becomes.
-As with the scalar forms, `reg` and `wire` build the same declaration and which one an array
-turns out to be is read off how it is driven. -/
+As with the scalar forms, `reg` and `wire` are distinct declarations: a `reg` array's elements
+are assigned only in `always` blocks and a `wire` array's only by `assign` or in `always_comb`,
+which `Module.checkKinds` enforces per element. -/
 syntax "reg" ident ("[" term "]")+ ":" term ";" : circuit_item
 syntax "wire" ident ("[" term "]")+ ":" term ";" : circuit_item
 /-- The *port* side of a binding: a name, an element of an array port, or one field of one element
@@ -304,6 +318,19 @@ override it into disagreeing with the parameter it was derived from. -/
 syntax "let" ident ":=" term ";" : circuit_item
 syntax "always" "@(posedge" ident ")" "{" circuit_stmt* "}" : circuit_item
 syntax "always" "@(negedge" ident ")" "{" circuit_stmt* "}" : circuit_item
+/-- A combinational block, `always_comb { .. }`: one process, its statements run in order with
+blocking assignment. Outside one, every statement is a process of its own and a signal may be
+assigned by only one of them -- so an accumulation such as
+
+```
+always_comb {
+  s = 0;
+  for i < 4 { s = s + v[i]; }
+}
+```
+
+needs the block, as it would in SystemVerilog. `Module.check` is where the rule lives. -/
+syntax "always_comb" "{" circuit_stmt* "}" : circuit_item
 syntax circuit_stmt : circuit_item
 
 /-- Lower a `circuit_expr` against an explicit environment and expected width:
@@ -358,6 +385,10 @@ structure SymCtx where
   They are looked up *before* the signal environment, so a loop binder shadows a signal of the
   same name -- the inner scope wins, as it does anywhere else. -/
   genvars : List Name := []
+  /-- Whether the statements being elaborated are inside an `always` or `always_comb` block,
+  where an assignment is written `x = e;`. Outside one it is a continuous assignment and is
+  written `assign x = e;`. Each form is refused in the other's position. -/
+  inBlock : Bool := false
 
 /-- What the right-hand side of an array assignment has to be. Said once, because the two
 assignment rules both need it and the failure is easy to misread: without it a `wire s[3]` on the
@@ -924,10 +955,46 @@ private def assignTargetWidth (ctx : SymCtx) (x : Ident) : MacroM SymWidth := do
     throwWidth x (.assignToInput x.getId)
   widthOfStx ctx.env x
 
+/-- An assignment spelled for the other position: `assign` inside a block, or a bare `x = e;`
+outside one. -/
+private def wrongSpelling (ctx : SymCtx) (stx : Syntax) (isAssign : Bool) : MacroM Unit := do
+  if isAssign && ctx.inBlock then
+    Macro.throwErrorAt stx "inside an `always` or `always_comb` block an assignment is written \
+      `x = e;`: `assign` marks a continuous assignment, which exists only at module level"
+  if !isAssign && !ctx.inBlock then
+    Macro.throwErrorAt stx "outside an `always` or `always_comb` block an assignment is a \
+      continuous one and is written `assign x = e;`"
+
 mutual
 
 /-- Lower a statement against the declarations in `ctx`. -/
-private partial def elabStmt (ctx : SymCtx) : TSyntax `circuit_stmt → MacroM (TSyntax `term)
+private partial def elabStmt (ctx : SymCtx) (stx : TSyntax `circuit_stmt) :
+    MacroM (TSyntax `term) := do
+  match stx with
+  -- The in-block spellings are the module-level ones without `assign`, and are lowered as them,
+  -- so the two cannot come to mean different things.
+  | `(circuit_stmt| $x:ident = $e:circuit_expr ;) =>
+      wrongSpelling ctx stx false
+      elabAssign ctx (← `(circuit_stmt| assign $x:ident = $e ;))
+  | `(circuit_stmt| $x:ident : $w:term = $e:circuit_expr ;) =>
+      wrongSpelling ctx stx false
+      elabAssign ctx (← `(circuit_stmt| assign $x:ident : $w = $e ;))
+  | `(circuit_stmt| $x:ident [ $i:circuit_expr ] . $f:ident = $e:circuit_expr ;) =>
+      wrongSpelling ctx stx false
+      elabAssign ctx (← `(circuit_stmt| assign $x:ident [ $i ] . $f:ident = $e ;))
+  | `(circuit_stmt| $m:ident $[[$addrs:circuit_expr]]* = $e:circuit_expr ;) =>
+      wrongSpelling ctx stx false
+      elabAssign ctx (← `(circuit_stmt| assign $m:ident $[[$addrs]]* = $e ;))
+  | `(circuit_stmt| assign $_:ident = $_:circuit_expr ;)
+  | `(circuit_stmt| assign $_:ident : $_:term = $_:circuit_expr ;)
+  | `(circuit_stmt| assign $_:ident [ $_:circuit_expr ] . $_:ident = $_:circuit_expr ;)
+  | `(circuit_stmt| assign $_:ident $[[$_:circuit_expr]]* = $_:circuit_expr ;) =>
+      wrongSpelling ctx stx true
+      elabAssign ctx stx
+  | _ => elabAssign ctx stx
+
+/-- Lower a statement, once its spelling is known to suit its position. -/
+private partial def elabAssign (ctx : SymCtx) : TSyntax `circuit_stmt → MacroM (TSyntax `term)
   | `(circuit_stmt| assign $x:ident = $e:circuit_expr ;) => do
       -- A bare name on the left is an array when the declarations say so, and then this is an
       -- array copy rather than a scalar assignment -- the same dispatch-by-declaration `a[i]`
@@ -999,7 +1066,12 @@ private partial def elabStmt (ctx : SymCtx) : TSyntax `circuit_stmt → MacroM (
             `(Stmt.store $(quote m.getId) $elemW
                 $(← checkExpr ctx aw addr) $(← checkExpr ctx elemW e))
           else throwWidth m (.rank m.getId 1 addrs.size)
-  | `(circuit_stmt| if $c:circuit_expr { $[$t:circuit_item]* } else { $[$f:circuit_item]* }) => do
+  | stx@`(circuit_stmt| if $c:circuit_expr { $[$t:circuit_item]* } else { $[$f:circuit_item]* }) => do
+      -- Only the hardware `if` reaches here: `mkStmtList` and `mkItemList` take the static forms
+      -- first, and those are generate-time and legal at module level.
+      unless ctx.inBlock do
+        Macro.throwErrorAt stx "a hardware `if` exists only inside an `always` or `always_comb` \
+          block; at module level select a value with `assign x = c ? a : b;`"
       let cond ← checkExpr ctx (← ofNat 1) c
       `(Stmt.if_ $cond $(← mkStmtList ctx (← asStmts t)) $(← mkStmtList ctx (← asStmts f)))
   | stx => Macro.throwErrorAt stx "unsupported circuit statement"
@@ -1030,7 +1102,7 @@ private partial def mkStmtList (ctx : SymCtx) (ss : Array (TSyntax `circuit_stmt
           match i with
           | `(circuit_item| $st:circuit_stmt) => pure st
           | _ => Macro.throwErrorAt i
-              "only statements may appear in a `for` inside an `always` block; a declaration or \
+              "only statements may appear in a `for` inside an `always` or `always_comb` block; a declaration or \
                an instance belongs at module level"
         `((List.range $n).flatMap (fun $v => $(← mkStmtList inner stmts)) ++ $acc)
     | _ => `($(← elabStmt ctx s) :: $acc)
@@ -1127,10 +1199,11 @@ private def elabItem (ctx : SymCtx) : TSyntax `circuit_item → MacroM (TSyntax 
   | `(circuit_item| reg $x:ident : $w:term ;) => `(Item.reg $(quote x.getId) $w)
   | `(circuit_item| memory $x:ident [ $d:term ] : $w:term ;) =>
       `(Item.mem $(quote x.getId) $d $w)
-  | `(circuit_item| wire $x:ident : $w:term ;) => `(Item.reg $(quote x.getId) $w)
-  | `(circuit_item| reg $x:ident $[[$ns:term]]* : $w:term ;)
-  | `(circuit_item| wire $x:ident $[[$ns:term]]* : $w:term ;) =>
+  | `(circuit_item| wire $x:ident : $w:term ;) => `(Item.wire $(quote x.getId) $w)
+  | `(circuit_item| reg $x:ident $[[$ns:term]]* : $w:term ;) =>
       `(Item.array $(quote x.getId) [$ns,*] $w)
+  | `(circuit_item| wire $x:ident $[[$ns:term]]* : $w:term ;) =>
+      `(Item.wireArray $(quote x.getId) [$ns,*] $w)
   | `(circuit_item| ( $sub:term ) $iname:ident ( $[$bs:circuit_binding],* ) ;)
   | `(circuit_item| $sub:ident $iname:ident ( $[$bs:circuit_binding],* ) ;) => do
       -- `$sub` is spliced as the user wrote it, so it resolves at the use site. The macro has no
@@ -1144,10 +1217,12 @@ private def elabItem (ctx : SymCtx) : TSyntax `circuit_item → MacroM (TSyntax 
       `(Item.inst (indexedName $(quote iname.getId) $i) $sub $(← mkBindings ctx bs))
   | `(circuit_item| always @(posedge $c:ident ) { $[$ss:circuit_stmt]* }) => do
       checkClock ctx c
-      `(Item.always (Event.posedge $(quote c.getId)) $(← mkStmtList ctx ss))
+      `(Item.always (Event.posedge $(quote c.getId)) $(← mkStmtList { ctx with inBlock := true } ss))
   | `(circuit_item| always @(negedge $c:ident ) { $[$ss:circuit_stmt]* }) => do
       checkClock ctx c
-      `(Item.always (Event.negedge $(quote c.getId)) $(← mkStmtList ctx ss))
+      `(Item.always (Event.negedge $(quote c.getId)) $(← mkStmtList { ctx with inBlock := true } ss))
+  | `(circuit_item| always_comb { $[$ss:circuit_stmt]* }) => do
+      `(Item.comb $(← mkStmtList { ctx with inBlock := true } ss))
   | `(circuit_item| $s:circuit_stmt) => do
       `(Item.stmt $(← elabStmt ctx s))
   | stx => Macro.throwErrorAt stx "unsupported circuit item"
@@ -1309,7 +1384,7 @@ macro_rules
 ```lean
 module! counter #[(w : Nat)] (clk : 1) -> (q : w) {
   reg q : w;
-  always @(posedge clk) { assign q = q + 1; }
+  always @(posedge clk) { q = q + 1; }
 }
 ```
 

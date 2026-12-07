@@ -298,9 +298,31 @@ last-write-wins means what it says.
 
 `for` is unrolled by the elaborator -- `Stmt` has no loop constructor -- so a loop with a carried
 variable is where a design meets this.
+
+**Only inside one `always_comb` block.** A signal has exactly one driving process, and a loose
+statement is a process of its own, so every design below keeps its repeated writes in a block --
+and `accumLoose` is the same accumulation written loose, which `Module.check` refuses. The sort
+still sees the block's statements one at a time, interleaved with the continuous assignments
+around them, so the write-after-write edges are as necessary as they were.
 -/
 
 module! accum #[] (a : 8, b : 8) -> (y : 8) {
+  wire v[2] : 8;
+  wire s : 8;
+  assign v[0] = a;
+  assign v[1] = b;
+  always_comb {
+    s = 0;
+    for i < 2 {
+      s = s + v[i];
+    }
+  }
+  assign y = s;
+}
+
+#guard accum.check.isOk
+
+module! accumLoose #[] (a : 8, b : 8) -> (y : 8) {
   wire v[2] : 8;
   wire s : 8;
   assign v[0] = a;
@@ -311,6 +333,11 @@ module! accum #[] (a : 8, b : 8) -> (y : 8) {
   }
   assign y = s;
 }
+
+/--
+info: "'s' is driven by two processes, a combinational process and a combinational process. A signal is assigned in exactly one process: put repeated combinational assignments inside one `always_comb` block"
+-/
+#guard_msgs in #eval match accumLoose.check with | .ok () => "ok" | .error e => e.render
 
 private def accumIn : State := [(`a, w8 1), (`b, w8 2)]
 
@@ -332,12 +359,15 @@ them, and blocking assignment says 1.
 module! lateWrite #[] (i : 8) -> (y : 8) {
   wire s : 8;
   wire t : 8;
-  assign s = t;
-  assign s = 1;
+  always_comb {
+    s = t;
+    s = 1;
+  }
   assign t = i;
   assign y = s;
 }
 
+#guard lateWrite.check.isOk
 #guard lateWrite.settleOrder.unresolved = []
 #guard lateWrite.settleOrder.steps.map Stmt.targets
   = [[.sig `t], [.sig `s], [.sig `s], [.sig `y]]
@@ -349,15 +379,23 @@ behaviour this file had before the write-after-write edges and it is unchanged b
 it would need the reader's position to matter, and position must *not* matter for a singly-driven
 signal, which is the whole reason `reversed` above settles in one pass. Pinned so the divergence
 cannot move quietly.
+
+The single-driver rule confines it to the inside of one `always_comb` block, which is also what
+makes it fixable: a reader in the block should see its position's value and a reader outside the
+final one, and the process boundary now says which kind a reader is. The sort does not use that
+yet.
 -/
 
 module! between #[] (i : 8) -> (y : 8) {
   wire s : 8;
-  assign s = 1;
-  assign y = s;
-  assign s = i;
+  always_comb {
+    s = 1;
+    y = s;
+    s = i;
+  }
 }
 
+#guard between.check.isOk
 #guard between.settleOrder.unresolved = []
 #guard settledAt between [(`i, w8 9)] `y = some 9
 

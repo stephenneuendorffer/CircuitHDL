@@ -106,6 +106,48 @@ private def verifies (m : Module) : Bool :=
 #guard verifies shifter
 #guard verifies swapSeq
 #guard verifies swapComb
+#guard verifies chainSeq
+#guard verifies chainComb
+
+/-! ### The non-blocking/blocking pair, on the netlist
+
+`CircuitHdlTest/Semantics.lean` runs the chain pair on the evaluator; this is the same input
+sequence through `Veir.Netlist`, where the two kinds of block are a `seq.firreg` against a wire.
+A design without a clock settles each tick rather than stepping.
+
+The swaps are here for what the netlist does with them. Neither can be loaded through an input,
+and every simulator refuses a testbench driving `a` -- the last line checks the netlist's own
+refusal. `swapComb` is a combinational loop, and **the netlist never sees it**: the lowering reads
+`b` before anything defines it, falls back to a constant zero, and emits two constant outputs (the
+printed IR above). The evaluator instead settles to whatever `b` held, so the two agree here only
+because both start from zero.
+-/
+
+private def netRun (m : Module) (clocked : Bool) (ins : List State) : String :=
+  let s := lowered m
+  let step (σ : s.Rep) (i : State) := if clocked then s.stepClock `clk σ i else s.settle σ i
+  let (_, out) := ins.foldl (fun (σ, acc) i =>
+    let σ' := step σ i
+    let q := s.query σ'
+    (σ', acc ++ [match s.error σ' with
+      | some e => s!"error: {e.render}"
+      | none => s!"{(q.valueOf? `a, q.valueOf? `b)}"])) (s.init, [])
+  ", ".intercalate out
+
+/--
+info: chainSeq   ((some 1), (some 0)), ((some 0), (some 1)), ((some 1), (some 0)), ((some 1), (some 1))
+chainComb  ((some 1), (some 1)), ((some 0), (some 0)), ((some 1), (some 1)), ((some 1), (some 1))
+swapSeq    ((some 0), (some 0))
+swapComb   ((some 0), (some 0))
+drive a    error: the testbench drives 'a', which is not an input; a design is reached only through its inputs
+-/
+#guard_msgs in #eval do
+  let xs : List State := [1, 0, 1, 1].map fun v => [(`x, Cell.sig (Value.ofNat 1 v))]
+  IO.println s!"chainSeq   {netRun chainSeq true xs}"
+  IO.println s!"chainComb  {netRun chainComb false xs}"
+  IO.println s!"swapSeq    {netRun swapSeq true [[]]}"
+  IO.println s!"swapComb   {netRun swapComb false [[]]}"
+  IO.println s!"drive a    {netRun chainSeq true [[(`a, Cell.sig (Value.ofNat 1 1))]]}"
 
 -- The FIFO is the design that exercises everything at once: two clock domains, a memory read
 -- combinationally and written under a condition, and ten registers split between the domains.
@@ -169,10 +211,29 @@ private def mixedMod : Module :=
              { kind := .sequential, sensitivity := [.posedge `clk],
                body := [.assign `q (.var `d)] }] }
 
+-- `Module.check` reports it before the lowering is reached: two processes drive `q`, which is
+-- the single-driver rule, whatever kinds the two processes are.
 /--
-info: "'q' is assigned both combinationally and from a clocked process, so it is neither a wire nor a register"
+info: "'q' is driven by two processes, a combinational process and the `always` block on 'clk'. A signal is assigned in exactly one process: put repeated combinational assignments inside one `always_comb` block"
 -/
 #guard_msgs in #eval err mixedMod
+
+/-- The lowering's own refusal is still reachable, through an **array**. The single-driver rule is
+per element, so a combinational element beside a clocked one passes `Module.check`; but the
+lowering decides wire or register per declaration, and an array that is both is neither. -/
+private def mixedArrMod : Module :=
+  { name := `mixedArrMod, inputs := [(`clk, 1), (`d, 1)], outputs := [], regs := [],
+    arrays := [(`a, [2], 1)],
+    body := [{ kind := .combinational, sensitivity := [], body := [.setElem `a 1 [2] [0] (.var `d)] },
+             { kind := .sequential, sensitivity := [.posedge `clk],
+               body := [.setElem `a 1 [2] [1] (.var `d)] }] }
+
+#guard (Module.check mixedArrMod).isOk
+
+/--
+info: "'a' is assigned both combinationally and from a clocked process, so it is neither a wire nor a register"
+-/
+#guard_msgs in #eval err mixedArrMod
 
 /-- The race `Module.singleClocked` exists to rule out, rejected here for the same reason. -/
 private def twoClockMod : Module :=
@@ -181,8 +242,26 @@ private def twoClockMod : Module :=
              { kind := .sequential, sensitivity := [.posedge `c2],
                body := [.assign `q (.var `d)] }] }
 
-/-- info: "'q' is driven by more than one clock" -/
+/--
+info: "'q' is driven by two processes, the `always` block on 'c1' and the `always` block on 'c2'. A signal is assigned in exactly one process: put repeated combinational assignments inside one `always_comb` block"
+-/
 #guard_msgs in #eval err twoClockMod
+
+/-- Two clocks driving two elements of one array: legal by the single-driver rule, which is per
+element, and still a race by `Module.singleClocked`, which judges an array whole. The lowering
+refuses it for that reason. -/
+private def twoClockArrMod : Module :=
+  { name := `twoClockArrMod, inputs := [(`c1, 1), (`c2, 1), (`d, 1)], outputs := [], regs := [],
+    arrays := [(`a, [2], 1)],
+    body := [{ kind := .sequential, sensitivity := [.posedge `c1],
+               body := [.setElem `a 1 [2] [0] (.var `d)] },
+             { kind := .sequential, sensitivity := [.posedge `c2],
+               body := [.setElem `a 1 [2] [1] (.var `d)] }] }
+
+#guard (Module.check twoClockArrMod).isOk
+
+/-- info: "'a' is driven by more than one clock" -/
+#guard_msgs in #eval err twoClockArrMod
 
 /-- A memory written outside an `always`, so its write port has no clock to take. -/
 private def combStoreMod : Module :=
@@ -242,8 +321,8 @@ private def memAdapt : Module :=
     assign dw = hi[raddr];
     always @(posedge clk) {
       if we {
-        assign lo[narrow] = din;
-        assign hi[wide] = din;
+        lo[narrow] = din;
+        hi[wide] = din;
       } else { }
     }
   }

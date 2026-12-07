@@ -130,20 +130,20 @@ def asyncFifoResetEmptyLow : Module :=
     assign raddr = rbin[1:0];
     assign m.data = mem[raddr];
     always @(posedge wclk) {
-      assign wbin = wrst ? 0 : wbnext;
-      assign wptr = wrst ? 0 : wgnext;
-      assign wq1 = wrst ? 0 : rptr;
-      assign wq2 = wrst ? 0 : wq1;
-      assign wfull = wrst ? 0 : wfullnext;
-      if wfire { assign mem[waddr] = s.data; } else { }
+      wbin = wrst ? 0 : wbnext;
+      wptr = wrst ? 0 : wgnext;
+      wq1 = wrst ? 0 : rptr;
+      wq2 = wrst ? 0 : wq1;
+      wfull = wrst ? 0 : wfullnext;
+      if wfire { mem[waddr] = s.data; } else { }
     }
     always @(posedge rclk) {
-      assign rbin = rrst ? 0 : rbnext;
-      assign rptr = rrst ? 0 : rgnext;
-      assign rq1 = rrst ? 0 : wptr;
-      assign rq2 = rrst ? 0 : rq1;
+      rbin = rrst ? 0 : rbnext;
+      rptr = rrst ? 0 : rgnext;
+      rq1 = rrst ? 0 : wptr;
+      rq2 = rrst ? 0 : rq1;
       -- The one changed value: 0 here means "not empty".
-      assign rempty = rrst ? 0 : remptynext;
+      rempty = rrst ? 0 : remptynext;
     }
   }
 

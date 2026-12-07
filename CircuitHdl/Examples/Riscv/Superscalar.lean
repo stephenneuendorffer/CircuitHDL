@@ -440,7 +440,7 @@ module! riscvSuperscalarWith #[(iss : Module)]
     invariant `pc = fb_pc + 4 * fb_n + (fb_pend ? 12 : 0)`: the outstanding request is always
     for the three words after the tail. A redirect clears `fb_n` and `fb_pend` together, so
     the answer in flight is dropped and the next request is the first at the target. -/
-    assign pc = rst ? 0 : (taken ? target : (req ? pc + 12 : pc));
+    pc = rst ? 0 : (taken ? target : (req ? pc + 12 : pc));
     -- `flushIF` rather than `taken` for what the redirect *discards*, so the policy unit owns
     -- that decision rather than the datapath restating it. `pc` and `fb_pc` still read `taken`
     -- because they need `target`, which is the same split the scalar core makes. Written with
@@ -448,75 +448,75 @@ module! riscvSuperscalarWith #[(iss : Module)]
     -- unit's `flushIF` output had no reader at all. That is the second time in this pair of
     -- directories a mutation has been left green by a datapath restating a policy, and the
     -- trap is recorded in `AGENTS.md` from the first.
-    assign fb_pend = rst ? 0 : (flushIF ? 0 : req);
-    assign fb_n = rst ? 0 : (flushIF ? 0 : keep);
-    assign fb_pc = rst ? 0 : (taken ? target : fb_pc + {(0 : 60), nIssue, (0 : 2)});
+    fb_pend = rst ? 0 : (flushIF ? 0 : req);
+    fb_n = rst ? 0 : (flushIF ? 0 : keep);
+    fb_pc = rst ? 0 : (taken ? target : fb_pc + {(0 : 60), nIssue, (0 : 2)});
     -- What ID did not take slides down to the front of the buffer. `win` already holds the
     -- buffer with this cycle's answer behind it, so the shift is one select per entry.
     for k < 6 {
-      assign fb[k] = win[wi[k]];
+      fb[k] = win[wi[k]];
     }
 
     -- ID/EX. A slot below `nIssue` issued; the rest did not and will be the leading slots of
     -- the next group. `memBusy` holds the whole register, as in the scalar core.
     for k < 3 {
-      assign de_valid[k] = rst ? 0
+      de_valid[k] = rst ? 0
                          : (memBusy ? de_valid[k] : (flushID ? 0 : (nIssue > k)));
-      assign de_pc[k] = memBusy ? de_pc[k] : (fb_pc + 4 * k);
-      assign de_rs1[k] = memBusy ? de_rs1[k] : rs1[k];
-      assign de_rs2[k] = memBusy ? de_rs2[k] : rs2[k];
-      assign de_rd[k] = memBusy ? de_rd[k] : rd[k];
-      assign de_a[k] = memBusy ? de_a[k] : idA[k];
-      assign de_b[k] = memBusy ? de_b[k] : idB[k];
-      assign de_imm[k] = memBusy ? de_imm[k] : imm[k];
-      assign de_aluOp[k] = memBusy ? de_aluOp[k] : idAluOp[k];
-      assign de_f3[k] = memBusy ? de_f3[k] : f3[k];
-      assign de_isOp[k] = memBusy ? de_isOp[k] : isOp[k];
-      assign de_isLui[k] = memBusy ? de_isLui[k] : isLui[k];
-      assign de_isAuipc[k] = memBusy ? de_isAuipc[k] : isAuipc[k];
-      assign de_isJal[k] = memBusy ? de_isJal[k] : isJal[k];
-      assign de_isJalr[k] = memBusy ? de_isJalr[k] : isJalr[k];
-      assign de_isBr[k] = memBusy ? de_isBr[k] : isBr[k];
-      assign de_isLoad[k] = memBusy ? de_isLoad[k] : isLoad[k];
-      assign de_isStore[k] = memBusy ? de_isStore[k] : isStore[k];
-      assign de_isCas[k] = memBusy ? de_isCas[k] : isCas[k];
-      assign de_we[k] = memBusy ? de_we[k] : idWe[k];
+      de_pc[k] = memBusy ? de_pc[k] : (fb_pc + 4 * k);
+      de_rs1[k] = memBusy ? de_rs1[k] : rs1[k];
+      de_rs2[k] = memBusy ? de_rs2[k] : rs2[k];
+      de_rd[k] = memBusy ? de_rd[k] : rd[k];
+      de_a[k] = memBusy ? de_a[k] : idA[k];
+      de_b[k] = memBusy ? de_b[k] : idB[k];
+      de_imm[k] = memBusy ? de_imm[k] : imm[k];
+      de_aluOp[k] = memBusy ? de_aluOp[k] : idAluOp[k];
+      de_f3[k] = memBusy ? de_f3[k] : f3[k];
+      de_isOp[k] = memBusy ? de_isOp[k] : isOp[k];
+      de_isLui[k] = memBusy ? de_isLui[k] : isLui[k];
+      de_isAuipc[k] = memBusy ? de_isAuipc[k] : isAuipc[k];
+      de_isJal[k] = memBusy ? de_isJal[k] : isJal[k];
+      de_isJalr[k] = memBusy ? de_isJalr[k] : isJalr[k];
+      de_isBr[k] = memBusy ? de_isBr[k] : isBr[k];
+      de_isLoad[k] = memBusy ? de_isLoad[k] : isLoad[k];
+      de_isStore[k] = memBusy ? de_isStore[k] : isStore[k];
+      de_isCas[k] = memBusy ? de_isCas[k] : isCas[k];
+      de_we[k] = memBusy ? de_we[k] : idWe[k];
     }
-    assign de_c = memBusy ? de_c : rfC;
+    de_c = memBusy ? de_c : rfC;
 
     for k < 3 {
-      assign em_valid[k] = rst ? 0 : (memBusy ? em_valid[k] : de_valid[k]);
-      assign em_pc[k] = memBusy ? em_pc[k] : de_pc[k];
-      assign em_rd[k] = memBusy ? em_rd[k] : de_rd[k];
-      assign em_we[k] = memBusy ? em_we[k] : de_we[k];
-      assign em_isLoad[k] = memBusy ? em_isLoad[k] : de_isLoad[k];
-      assign em_isStore[k] = memBusy ? em_isStore[k] : de_isStore[k];
-      assign em_isCas[k] = memBusy ? em_isCas[k] : de_isCas[k];
-      assign em_isLink[k] = memBusy ? em_isLink[k] : (de_isJal[k] | de_isJalr[k]);
-      assign em_aluY[k] = memBusy ? em_aluY[k] : exAddr[k];
-      assign em_link[k] = memBusy ? em_link[k] : exLink[k];
-      assign em_sdata[k] = memBusy ? em_sdata[k] : exB[k];
+      em_valid[k] = rst ? 0 : (memBusy ? em_valid[k] : de_valid[k]);
+      em_pc[k] = memBusy ? em_pc[k] : de_pc[k];
+      em_rd[k] = memBusy ? em_rd[k] : de_rd[k];
+      em_we[k] = memBusy ? em_we[k] : de_we[k];
+      em_isLoad[k] = memBusy ? em_isLoad[k] : de_isLoad[k];
+      em_isStore[k] = memBusy ? em_isStore[k] : de_isStore[k];
+      em_isCas[k] = memBusy ? em_isCas[k] : de_isCas[k];
+      em_isLink[k] = memBusy ? em_isLink[k] : (de_isJal[k] | de_isJalr[k]);
+      em_aluY[k] = memBusy ? em_aluY[k] : exAddr[k];
+      em_link[k] = memBusy ? em_link[k] : exLink[k];
+      em_sdata[k] = memBusy ? em_sdata[k] : exB[k];
     }
-    assign em_c = memBusy ? em_c : de_c;
+    em_c = memBusy ? em_c : de_c;
 
     for k < 3 {
-      assign mw_valid[k] = rst ? 0 : (memBusy ? 0 : em_valid[k]);
-      assign mw_pc[k] = em_pc[k];
-      assign mw_rd[k] = em_rd[k];
-      assign mw_we[k] = em_we[k];
-      assign mw_val[k] = memVal[k];
-      assign mw_isLoad[k] = em_isLoad[k] & ~em_isCas[k];
+      mw_valid[k] = rst ? 0 : (memBusy ? 0 : em_valid[k]);
+      mw_pc[k] = em_pc[k];
+      mw_rd[k] = em_rd[k];
+      mw_we[k] = em_we[k];
+      mw_val[k] = memVal[k];
+      mw_isLoad[k] = em_isLoad[k] & ~em_isCas[k];
     }
-    assign casPhase = rst ? 0 : memBusy;
+    casPhase = rst ? 0 : memBusy;
 
     /- Three writers, youngest first, as **one** assignment per register: a clocked process is
     non-blocking and last-statement-wins, so three statements would let a slot that is not
     writing clobber a slot that is. -/
     for i < 32 {
       if #(i == 0) {
-        assign x[i] = 0;
+        x[i] = 0;
       } else {
-        assign x[i] = rst ? 0
+        x[i] = rst ? 0
           : ((mw_valid[2] & mw_we[2] & (mw_rd[2] == i)) ? wbVal[2]
             : ((mw_valid[1] & mw_we[1] & (mw_rd[1] == i)) ? wbVal[1]
               : ((mw_valid[0] & mw_we[0] & (mw_rd[0] == i)) ? wbVal[0] : x[i])));

@@ -72,8 +72,8 @@ module! sync2W #[(w : Nat)] (clk : 1, din : w) -> (dout : w) {
   reg q1 : w;
   reg q2 : w;
   always @(posedge clk) {
-    assign q1 = din;
-    assign q2 = q1;
+    q1 = din;
+    q2 = q1;
   }
   assign dout = q2;
 }
@@ -197,12 +197,12 @@ module! asyncFifo #[(depth dw : Nat) (_h : validDepth depth = true := by decide)
     -- The memory write needs no reset guard: `s.ready` is gated on `~wrst`, so `wfire` is low
     -- throughout reset and the store cannot fire.
     always @(posedge wclk) {
-      assign wbin = wrst ? 0 : wbnext;
-      assign wptr = wrst ? 0 : wgnext;
-      assign wq1 = wrst ? 0 : rptr;
-      assign wq2 = wrst ? 0 : wq1;
-      assign wfull = wrst ? 0 : wfullnext;
-      if wfire { assign mem[waddr] = s.data; } else { }
+      wbin = wrst ? 0 : wbnext;
+      wptr = wrst ? 0 : wgnext;
+      wq1 = wrst ? 0 : rptr;
+      wq2 = wrst ? 0 : wq1;
+      wfull = wrst ? 0 : wfullnext;
+      if wfire { mem[waddr] = s.data; } else { }
     }
 
     -- `rempty` resets to 1 and `wfull` to 0: an empty FIFO, which is the state the design used to
@@ -211,11 +211,11 @@ module! asyncFifo #[(depth dw : Nat) (_h : validDepth depth = true := by decide)
     -- values reset drives are the ones the design would compute for itself, not a second opinion
     -- about what empty means.
     always @(posedge rclk) {
-      assign rbin = rrst ? 0 : rbnext;
-      assign rptr = rrst ? 0 : rgnext;
-      assign rq1 = rrst ? 0 : wptr;
-      assign rq2 = rrst ? 0 : rq1;
-      assign rempty = rrst ? 1 : remptynext;
+      rbin = rrst ? 0 : rbnext;
+      rptr = rrst ? 0 : rgnext;
+      rq1 = rrst ? 0 : wptr;
+      rq2 = rrst ? 0 : rq1;
+      rempty = rrst ? 1 : remptynext;
     }
   }
 

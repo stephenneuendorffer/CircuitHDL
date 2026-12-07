@@ -121,7 +121,7 @@ module! rowCopy #[] (clk : 1, x : 8) -> (first : 8, last : 8, mid : 8) {
   wire s[3] : 8;
   wire t[3] : 8;
   always @(posedge clk) {
-    for i < 2 { for j < 3 { assign g[i][j] = x + (i * 3 + j); } }
+    for i < 2 { for j < 3 { g[i][j] = x + (i * 3 + j); } }
   }
   -- A row out of the grid, then a whole array into another.
   assign s = g[1];
@@ -165,7 +165,7 @@ module! pick3 #[] (d[3] : 8, sel : 2) -> (o : 8, firstOfRow : 8) {
 module! useRow #[] (clk : 1, x : 8, sel : 2) -> (o : 8, f : 8) {
   reg g[2][3] : 8;
   always @(posedge clk) {
-    for i < 2 { for j < 3 { assign g[i][j] = x + (i * 3 + j); } }
+    for i < 2 { for j < 3 { g[i][j] = x + (i * 3 + j); } }
   }
   pick3 u (.d(g[1]), .sel(sel), .o(o), .firstOfRow(f));
 }

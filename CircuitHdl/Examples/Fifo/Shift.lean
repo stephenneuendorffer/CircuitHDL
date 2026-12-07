@@ -124,15 +124,15 @@ module! shiftFifo #[(depth dw : Nat)]
   assign widx = count - (rfire ? 1 : 0);
 
   always @(posedge clk) {
-    assign count = rst ? 0 : count + (wfire ? 1 : 0) - (rfire ? 1 : 0);
+    count = rst ? 0 : count + (wfire ? 1 : 0) - (rfire ? 1 : 0);
     -- Every slot but the last: take the new word if it lands here, otherwise shift the slot above
     -- down on a read, otherwise hold.
     for i < (depth - 1) {
-      assign r[i] =
+      r[i] =
         rst ? 0 : ((wfire & (widx == i)) ? s.data : (rfire ? r[i + 1] : r[i]));
     }
     -- The top slot has nothing above it to shift down, so a read leaves it alone.
-    assign r[depth - 1] =
+    r[depth - 1] =
       rst ? 0 : ((wfire & (widx == depth - 1)) ? s.data : r[depth - 1]);
   }
 }

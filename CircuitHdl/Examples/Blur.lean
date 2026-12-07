@@ -300,28 +300,28 @@ module! blur #[(imgW imgH cw : Nat) (_h : validImage imgW imgH = true := by deci
     -- cleared by a completed transfer, and by nothing else -- which is what makes `m.valid`
     -- unwithdrawable. Holding is the remaining case: `drain` is low while an unclaimed word sits
     -- here, so `adv` is low too and the `m.ready ? 0 : oval` arm keeps it.
-    assign oval = rst ? 0 : (adv ? haveOut : (m.ready ? 0 : oval));
-    assign odata = rst ? 0 : (adv ? result : odata);
+    oval = rst ? 0 : (adv ? haveOut : (m.ready ? 0 : oval));
+    odata = rst ? 0 : (adv ? result : odata);
 
     -- `k` wraps at the end of a frame rather than saturating, so frames stream back to back.
-    assign k = rst ? 0 : (adv ? ((k == total - 1) ? 0 : k + 1) : k);
+    k = rst ? 0 : (adv ? ((k == total - 1) ? 0 : k + 1) : k);
     -- `col` wraps at the end of a row *and* at the end of a frame: `total` is not a multiple of
     -- `imgW`, so a counter that only did the first would start the next frame mid-row.
-    assign col =
+    col =
       rst ? 0 : (adv ? ((k == total - 1) ? 0 : ((col == imgW - 1) ? 0 : col + 1)) : col);
-    assign wcol = rst ? 0 : (adv ? col : wcol);
+    wcol = rst ? 0 : (adv ? col : wcol);
 
     for i < 3 {
-      assign w[i][0] = rst ? 0 : (adv ? w[i][1] : w[i][0]);
-      assign w[i][1] = rst ? 0 : (adv ? w[i][2] : w[i][1]);
-      assign w[i][2] = rst ? 0 : (adv ? cv[i] : w[i][2]);
+      w[i][0] = rst ? 0 : (adv ? w[i][1] : w[i][0]);
+      w[i][1] = rst ? 0 : (adv ? w[i][2] : w[i][1]);
+      w[i][2] = rst ? 0 : (adv ? cv[i] : w[i][2]);
     }
 
     -- Only while the frame is still arriving. The flush would otherwise write `lb1` with the last
     -- row and leave the next frame's first row of taps reading it.
     if wen {
-      assign lb1[col] = up1;
-      assign lb0[col] = s.data;
+      lb1[col] = up1;
+      lb0[col] = s.data;
     } else { }
   }
 }

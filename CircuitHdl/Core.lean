@@ -307,6 +307,38 @@ def overlaps : Signal → Signal → Bool
 
 end Signal
 
+mutual
+
+/-- Every signal or memory a statement assigns, including inside both branches of an `if`.
+
+Both branches count: a register assigned on only one path still belongs to this process's clock,
+because the path taken is a run-time matter and the clock is not. -/
+def Stmt.targets : Stmt → List Signal
+  | .assign x _ => [.sig x]
+  | .store m _ _ _ => [.sig m]
+  | .setElem a _ _ i _ => [.elem a i]
+  | .setDyn a _ _ _ _ => [.elem a []]
+  -- An array copy writes everything the destination prefix covers.
+  | .assignArr dst _ => [dst.signal]
+  | .if_ _ t f => Stmt.targetsList t ++ Stmt.targetsList f
+
+def Stmt.targetsList : List Stmt → List Signal
+  | [] => []
+  | s :: rest => s.targets ++ Stmt.targetsList rest
+
+end
+
+/-- How a signal was declared, which decides what kind of process may assign it.
+
+`reg` and `wire` used to build the same declaration, and which one a signal turned out to be was
+read off how it was driven. Now the declaration is a claim that `Module.check` holds the design to:
+a `reg` is assigned only inside an `always` block, a `wire` only by `assign` or inside
+`always_comb`. -/
+inductive DeclKind where
+  | reg
+  | wire
+  deriving Repr, DecidableEq, BEq
+
 /-- Sensitivity events for sequential logic. -/
 inductive Event where
   | posedge : Name → Event
@@ -324,6 +356,15 @@ structure Process where
   kind : ProcKind
   sensitivity : List Event
   body : List Stmt
+  /-- What the module that *wrote* this process declared each of its targets to be.
+
+  Stamped when that module is assembled and renamed along with the body when it is flattened
+  into a parent, so the kind rule is judged against the declarations of the module a statement
+  belongs to. It cannot be read off the flattened module instead: a parent's `wire x` bound to an
+  instance's registered output is written by the instance's clocked process, which is how every
+  mesh link is wired, and is no fault of either module. Empty for a process built by hand, which
+  declares nothing. -/
+  declared : List (Signal × DeclKind) := []
   deriving Repr
 
 /-- What a port may be tied to in the parent: a signal, or one element of an array.
@@ -532,6 +573,10 @@ structure Module where
   /-- Instances, already flattened into `body`, kept only so their bindings can be checked. -/
   insts : List InstInfo := []
   body : List Process
+  /-- Whether each signal this module declares is a `reg` or a `wire`. This module's own
+  declarations only: an instance's are stamped onto its processes instead (`Process.declared`),
+  which is where the kind rule reads them. Empty for a module built by hand. -/
+  kinds : List (Name × DeclKind) := []
   deriving Repr
 
 /-- A scalar port, which is what most ports are and what every port was before array ports carried
@@ -583,15 +628,24 @@ its own.
 
 /-- A single item in a module body, as produced by the surface syntax. -/
 inductive Item where
-  /-- A register declaration, `reg q : 8;`. -/
+  /-- A register declaration, `reg q : 8;`, assigned only inside an `always` block. -/
   | reg : Name → Nat → Item
+  /-- A wire declaration, `wire w : 8;`, assigned only by `assign` or inside `always_comb`. -/
+  | wire : Name → Nat → Item
   /-- A memory declaration, `memory m[4] : 8;`. -/
   | mem : Name → (depth elemW : Nat) → Item
-  /-- An array declaration, `reg a[4] : 8;` or `reg r[4][4] : 8;`. -/
+  /-- An array of registers, `reg a[4] : 8;` or `reg r[4][4] : 8;`. -/
   | array : Name → (dims : List Nat) → (elemW : Nat) → Item
+  /-- An array of wires, `wire a[4] : 8;`. -/
+  | wireArray : Name → (dims : List Nat) → (elemW : Nat) → Item
   /-- A clocked block, `always @posedge(clk) { .. }`. -/
   | always : Event → List Stmt → Item
-  /-- A statement sitting directly in the module body, outside any `always`. -/
+  /-- A combinational block, `always_comb { .. }`: one process whose statements run in order,
+  each assignment visible to the ones after it. This is the only place a combinational signal may
+  be assigned more than once -- see `Module.check`'s single-driver rule. -/
+  | comb : List Stmt → Item
+  /-- A statement sitting directly in the module body, outside any block: a continuous
+  assignment, and a process of its own. -/
   | stmt : Stmt → Item
   /-- An instance of another module, `grayOf wg (.b(x), .g(y));`.
 
@@ -694,8 +748,21 @@ def Event.rename (f : Name → BindTarget) : Event → Event
   | .posedge c => .posedge (f c).nameOf
   | .negedge c => .negedge (f c).nameOf
 
+/-- Rename a written signal the way `Stmt.rename` renames the statement writing it: a port bound
+to an element or an array place lands there, and an array access composes a bound prefix. -/
+def Signal.rename (f : Name → BindTarget) : Signal → Signal
+  | .sig x =>
+      match f x with
+      | .elem a _ _ i => .elem a i
+      | .arr r => r.signal
+      | t => .sig t.nameOf
+  | .elem a i =>
+      let (n, _, _, i') := (f a).reindex 0 [] i
+      .elem n i'
+
 def Process.rename (f : Name → BindTarget) (p : Process) : Process :=
-  { p with sensitivity := p.sensitivity.map (Event.rename f), body := Stmt.renameList f p.body }
+  { p with sensitivity := p.sensitivity.map (Event.rename f), body := Stmt.renameList f p.body,
+           declared := p.declared.map fun (s, k) => (s.rename f, k) }
 
 namespace Item
 
@@ -828,35 +895,60 @@ equation lemmas for them -- which is what makes a parameterized module's well-fo
 
 namespace Item
 
-/-- Walk the items in source order, turning a run of loose statements into one combinational
-process, an instance into its flattened processes, and an `always` into a sequential one.
+/-- Walk the items in source order, turning each into the processes it denotes.
 
-Source order matters because `Module.settle` makes a single ordered pass, so a statement that
-depends on an instance's output has to come after it. For a module with no instances this is one
-combinational process followed by the `always` blocks -- exactly what it has always been. -/
-def processes (pending : List Stmt) : List Item → List Process
-  | [] => flushPending pending
-  | .stmt s :: rest => processes (pending ++ [s]) rest
+**A loose statement is a process of its own**, as a continuous assignment is in Verilog, and so is
+each connection an instance's bindings need. An `always_comb` block is one process however many
+statements it holds, and an `always` block likewise. The boundaries are what `Module.check`'s
+single-driver rule counts: a signal assigned twice at module level is two processes driving it,
+where the same two assignments inside one `always_comb` are one process assigning in order.
+
+They used to be grouped -- a run of loose statements was one process -- which made
+`assign a = 1; assign a = a + b;` legal at module level, with blocking meaning. -/
+def processes (ks : List (Name × DeclKind)) : List Item → List Process
+  | [] => []
+  | .stmt s :: rest => comb ks [s] :: processes ks rest
+  | .comb body :: rest => comb ks body :: processes ks rest
   | .always ev body :: rest =>
-      flushPending pending ++
-        { kind := ProcKind.sequential, sensitivity := [ev], body := body } :: processes [] rest
+      { kind := ProcKind.sequential, sensitivity := [ev], body := body,
+        declared := declaredOf ks body } :: processes ks rest
   | .inst iname sub bindings :: rest =>
-      let conns := instConnections iname bindings sub
-      flushPending pending
-        ++ (if conns.isEmpty then []
-            else [{ kind := ProcKind.combinational, sensitivity := [], body := conns }])
-        ++ sub.body.map (Process.rename (instRenaming iname bindings)) ++ processes [] rest
-  | _ :: rest => processes pending rest
+      (instConnections iname bindings sub).map (fun c => comb ks [c])
+        ++ sub.body.map (Process.rename (instRenaming iname bindings)) ++ processes ks rest
+  | _ :: rest => processes ks rest
 where
-  /-- Emit the accumulated run of loose statements, if there is one. -/
-  flushPending (pending : List Stmt) : List Process :=
-    if pending.isEmpty then []
-    else [{ kind := ProcKind.combinational, sensitivity := [], body := pending }]
+  /-- The declared kind of each signal a block writes, for those this module declares. A
+  connection writes the parent's own signal, so it is stamped with the parent's declarations
+  like any other statement here; an instance's processes arrive stamped by their own module. -/
+  declaredOf (ks : List (Name × DeclKind)) (body : List Stmt) : List (Signal × DeclKind) :=
+    (Stmt.targetsList body).filterMap fun t => (ks.lookup t.name).map (t, ·)
+  /-- A combinational process with these statements. -/
+  comb (ks : List (Name × DeclKind)) (body : List Stmt) : Process :=
+    { kind := ProcKind.combinational, sensitivity := [], body := body,
+      declared := declaredOf ks body }
+
+/-- The `reg` and `wire` declarations in a module body, as written. -/
+def declKinds : List Item → List (Name × DeclKind)
+  | [] => []
+  | .reg n _ :: rest => (n, .reg) :: declKinds rest
+  | .wire n _ :: rest => (n, .wire) :: declKinds rest
+  | .array n _ _ :: rest => (n, .reg) :: declKinds rest
+  | .wireArray n _ _ :: rest => (n, .wire) :: declKinds rest
+  | _ :: rest => declKinds rest
+
+/-- What each signal this module declares *is*: `reg` or `wire` as written, and a **`wire`** for
+an output the body does not redeclare -- Verilog's default for a port, and what an output driven
+by `assign` is. An output a clocked block drives has to say `reg q : 8;`, which is what `counter`
+has always written. -/
+def kinds (outs : List Port) (items : List Item) : List (Name × DeclKind) :=
+  let own := declKinds items
+  own ++ (outs.filter fun p => !own.any (·.1 == p.name)).map fun p => (p.name, .wire)
 
 /-- Every signal the module declares, including those an instance contributes. -/
 def locals : List Item → List (Name × Nat)
   | [] => []
   | .reg n w :: rest => (n, w) :: locals rest
+  | .wire n w :: rest => (n, w) :: locals rest
   | .inst iname sub bindings :: rest => instLocals iname bindings sub ++ locals rest
   | _ :: rest => locals rest
 
@@ -871,6 +963,7 @@ def memories : List Item → List (Name × Nat × Nat)
 def arrays : List Item → List (Name × List Nat × Nat)
   | [] => []
   | .array n ds w :: rest => (n, ds, w) :: arrays rest
+  | .wireArray n ds w :: rest => (n, ds, w) :: arrays rest
   | .inst iname sub bs :: rest => instArrays iname bs sub ++ arrays rest
   | _ :: rest => arrays rest
 
@@ -893,6 +986,7 @@ def Module.ofItems (name : Name) (ins outs : List Port) (items : List Item) : Mo
     arrays := Item.arrays items
     mems := Item.memories items
     insts := Item.infos items
-    body := Item.processes [] items }
+    body := Item.processes (Item.kinds outs items) items
+    kinds := Item.kinds outs items }
 
 end CircuitHdl

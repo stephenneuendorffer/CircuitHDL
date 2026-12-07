@@ -82,7 +82,7 @@ module! planDivMod #[] (a : 8, b : 8) -> (q : 8, r : 8) {
 `asyncFifo` slices its pointers to exactly the address width and so never can. -/
 module! planMemOob #[] (clk : 1, a : 4, d : 8) -> (o : 8) {
   memory m[4] : 8;
-  always @(posedge clk) { assign m[a] = d; }
+  always @(posedge clk) { m[a] = d; }
   assign o = m[a];
 }
 
@@ -91,7 +91,7 @@ Nothing in `Examples` writes one: the mesh's array bindings become per-element c
 module! planArrCopy #[] (clk : 1, d : 8) -> (o : 8) {
   reg g[2][3] : 8;
   wire s[3] : 8;
-  always @(posedge clk) { assign g[1][0] = d; }
+  always @(posedge clk) { g[1][0] = d; }
   assign s = g[1];
   assign o = s[0];
 }
@@ -253,9 +253,14 @@ private def report : String :=
     ++ illFormed.map (fun (nm, m) => agreesOnWellFormedness s!"ill {nm}" m)
     ++
     [ agrees "counter   " counter `clk (List.replicate 5 [(`rst, sig 1 0)]),
-      -- Non-blocking against blocking, which is the pair that pins the two execution modes.
-      agrees "swapSeq   " swapSeq `clk [[(`a, sig 1 1), (`b, sig 1 0)], []],
-      agrees "swapComb  " swapComb `clk [[(`a, sig 1 1), (`b, sig 1 0)], []],
+      -- Non-blocking against blocking. The swaps have no input to load them through, so they
+      -- run from power-up and compare zeros; they used to drive `a` and `b` directly, which every
+      -- `Sim` now refuses -- and a refusal on both sides would have read as agreement. The chain
+      -- pair is the contrast driven through a real input.
+      agrees "swapSeq   " swapSeq `clk [[], []],
+      agrees "swapComb  " swapComb `clk [[], []],
+      agrees "chainSeq  " chainSeq `clk ([1, 0, 1, 1].map fun v => [(`x, sig 1 v)]),
+      agrees "chainComb " chainComb `clk ([1, 0, 1, 1].map fun v => [(`x, sig 1 v)]),
       agrees "alu       " alu `clk
         ([0, 1, 2, 3].map fun o => [(`op, sig 2 o), (`a, sig 8 200), (`b, sig 8 3)]),
       agrees "shifter   " shifter `clk [[(`x, sig 8 0xAB)]],
@@ -315,6 +320,8 @@ ill clock that is not one bit: ok
 counter   : ok
 swapSeq   : ok
 swapComb  : ok
+chainSeq  : ok
+chainComb : ok
 alu       : ok
 shifter   : ok
 divmod    : ok
@@ -415,12 +422,17 @@ Each of these would be green if the thing above it were not doing its job.
 -- And that `agrees` can say something other than `ok`: a design compared against a *different*
 -- design reports two states rather than passing. Without this the report above would read the
 -- same if `agrees` returned `ok` unconditionally.
-/-- info: mismatch: ref=Except.ok [(`clk, [0]), (`a, [0]), (`b, [0])] fast=Except.ok [(`clk, [0]), (`a, [0]), (`b, [1])] -/
+-- Driven through `x`, since a testbench reaches a design only through its inputs: the first version
+-- drove `a` and `b` on the swaps, and once that was refused both sides failed alike and this read
+-- `mismatch: ok`.
+/--
+info: mismatch: ref=Except.ok [(`x, [1]), (`a, [1]), (`b, [1])] fast=Except.ok [(`x, [1]), (`a, [1]), (`b, [0])]
+-/
 #guard_msgs in #eval IO.println <|
-  let ins : List State := [[(`a, sig 1 1), (`b, sig 1 0)]]
-  let names := swapComb.initState.map Prod.fst
-  let a := swapComb.sim
-  let b := swapSeq.fastSim
+  let ins : List State := [[(`x, sig 1 1)]]
+  let names := chainComb.initState.map Prod.fst
+  let a := chainComb.sim
+  let b := chainSeq.fastSim
   let ref := shape names a (trace a `clk ins)
   let other := shape names b (trace b `clk ins)
   if ref == other then "mismatch: ok" else s!"mismatch: ref={repr ref} fast={repr other}"

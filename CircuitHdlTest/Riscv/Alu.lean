@@ -78,8 +78,9 @@ set_option maxHeartbeats 2000000
 #guard riscvAlu.regs.length = 15
 #guard riscvAlu.mems = []
 #guard riscvAlu.arrays = []
--- Combinational only, and every wire is driven before it is read.
-#guard riscvAlu.body.length = 1
+-- Combinational only -- one process per statement, none of them clocked -- and every wire is
+-- driven before it is read.
+#guard riscvAlu.body.all (!·.isSequential)
 #guard riscvAlu.settleOrder.unresolved = []
 
 /-! ### The statements, taken from the design rather than transcribed -/
@@ -232,7 +233,7 @@ read. Everything after it is arithmetic. -/
 theorem alu_settles (σ : State) (ov : BitVec 4) (av bv : BitVec 64) (h : AluOn σ ov av bv) :
     (Stmt.execBlockingList σ aluSteps) >>= (·.get? `y) = .ok (Value.mk 64 (aluOut ov av bv)) := by
   obtain ⟨hop, ha, hb, hy, h0, h1, h2, h3, h4, h5, hf, g0, g1, g2, g3, g4, g5, hlts, hltu⟩ := h
-  simp only [aluSteps, riscvAlu, Module.ofItems, Item.processes, Item.processes.flushPending,
+  simp only [aluSteps, riscvAlu, Module.ofItems, Item.processes, Item.processes.comb,
              List.map_cons, List.map_nil, List.flatten_cons, List.flatten_nil,
              List.nil_append, List.cons_append, List.append_nil,
              List.isEmpty_cons, Bool.false_eq_true, ite_false]

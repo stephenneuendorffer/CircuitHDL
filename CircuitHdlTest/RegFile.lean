@@ -140,7 +140,7 @@ module! memFile #[(depth dw aw : Nat)]
   memory m[depth] : dw;
   assign rd0 = m[ra0];
   always @(posedge clk) {
-    if we { assign m[wa] = wd; } else { }
+    if we { m[wa] = wd; } else { }
   }
 }
 
@@ -149,7 +149,7 @@ module! arrFile #[(depth dw aw : Nat)]
   reg r[depth] : dw;
   assign rd0 = r[ra0];
   always @(posedge clk) {
-    assign r[wa] = we ? wd : r[wa];
+    r[wa] = we ? wd : r[wa];
   }
 }
 
@@ -194,7 +194,7 @@ module! rfNoEnable #[(depth dw aw : Nat)]
   assign rd1 = r[ra1];
   always @(posedge clk) {
     for i < depth {
-      assign r[i] = rst ? 0 : ((wa == i) ? wd : r[i]);
+      r[i] = rst ? 0 : ((wa == i) ? wd : r[i]);
     }
   }
 }
@@ -212,7 +212,7 @@ module! rfBroadcast #[(depth dw aw : Nat)]
   assign rd1 = r[ra1];
   always @(posedge clk) {
     for i < depth {
-      assign r[i] = rst ? 0 : (we ? wd : r[i]);
+      r[i] = rst ? 0 : (we ? wd : r[i]);
     }
   }
 }

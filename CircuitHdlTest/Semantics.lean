@@ -195,6 +195,109 @@ private def readAB (r : Except EvalError State) : Option (Nat × Nat) :=
 -- Combinational: `a = b` lands first, so the second statement reads the *new* a. Both end up 0.
 #guard readAB (swapComb.settle start) = some (0, 0)
 
+/-! ### Order within a block
+
+The swaps above start from a state a testbench wrote into the registers directly, which no
+circuit can be put into from outside -- `swapSeq`'s only input is its clock -- and `swapComb` is a
+combinational loop. `chainSeq` and `chainComb` make the same contrast through an input, so every
+check here drives `x` and nothing else.
+
+Each design is also run with its two statements **written the other way round**. That is the
+question the two kinds of block answer differently, and it has three answers here, not two:
+
+- clocked, order cannot matter -- every right-hand side reads the state at the edge;
+- blocking with no cycle, order does not matter *in this language*, because
+  `CircuitHdl.SettleOrder` sorts a block's statements by what they read. Verilog runs them as
+  written, and `sourceOrder` below shows what that would give;
+- blocking around a cycle, order decides the answer, because the sort has nothing to go on and
+  falls back to source order.
+-/
+
+private def chainSeqRev : Module := module! chainSeqRev (clk : 1, x : 1) -> (a : 1, b : 1) {
+  reg a : 1;
+  reg b : 1;
+  always @(posedge clk) { b = a; a = x; }
+}
+
+private def chainCombRev : Module := module! chainCombRev (x : 1) -> (a : 1, b : 1) {
+  always_comb { b = a; a = x; }
+}
+
+private def swapSeqRev : Module := module! swapSeqRev (clk : 1) -> (a : 1, b : 1) {
+  reg a : 1;
+  reg b : 1;
+  always @(posedge clk) { b = a; a = b; }
+}
+
+private def swapCombRev : Module := module! swapCombRev (clk : 1) -> (a : 1, b : 1) {
+  wire a : 1;
+  wire b : 1;
+  always_comb { b = a; a = b; }
+}
+
+/-- `(a, b)` after each tick of driving `x` through the given values, from power-up. -/
+private def chainTrace (m : Module) (xs : List Nat) : Option (List (Nat × Nat)) :=
+  (m.run m.initState (xs.map fun v => [(`x, Value.ofNat 1 v)])).toOption.bind
+    fun σs => σs.mapM fun σ => readAB (.ok σ)
+
+/-- The same block settled in the order it was written, bypassing the sort -- what Verilog's
+blocking assignment does. Only meaningful for a module with one combinational process. -/
+private def sourceOrder (m : Module) (xs : List Nat) : Option (List (Nat × Nat)) :=
+  let order : SettleOrder := { steps := m.body.flatMap (·.body), unresolved := [] }
+  let rec go (σ : State) : List Nat → Option (List (Nat × Nat))
+    | [] => some []
+    | v :: rest => do
+        let σ' ← (Module.settleWith order (σ.apply [(`x, Value.ofNat 1 v)])).toOption
+        return (← readAB (.ok σ')) :: (← go σ' rest)
+  go m.initState xs
+
+private def xs : List Nat := [1, 0, 1, 1]
+
+/--
+info: chainSeq        [(1, 0), (0, 1), (1, 0), (1, 1)]
+chainSeqRev     [(1, 0), (0, 1), (1, 0), (1, 1)]
+chainComb       [(1, 1), (0, 0), (1, 1), (1, 1)]
+chainCombRev    [(1, 1), (0, 0), (1, 1), (1, 1)]
+  as written    [(1, 0), (0, 1), (1, 0), (1, 1)]
+swapSeq         (some (0, 1))
+swapSeqRev      (some (0, 1))
+swapComb        (some (0, 0))
+swapCombRev     (some (1, 1))
+loops           chainComb [] chainCombRev [] swapComb [b, a] swapCombRev [a, b]
+-/
+#guard_msgs in #eval do
+  let fmt (o : Option (List (Nat × Nat))) := match o with | some l => s!"{l}" | none => "failed"
+  IO.println s!"chainSeq        {fmt (chainTrace chainSeq xs)}"
+  IO.println s!"chainSeqRev     {fmt (chainTrace chainSeqRev xs)}"
+  IO.println s!"chainComb       {fmt (chainTrace chainComb xs)}"
+  IO.println s!"chainCombRev    {fmt (chainTrace chainCombRev xs)}"
+  IO.println s!"  as written    {fmt (sourceOrder chainCombRev xs)}"
+  -- The swaps cannot be loaded through an input, so these start from `start` as above.
+  IO.println s!"swapSeq         {readAB (swapSeq.step start [])}"
+  IO.println s!"swapSeqRev      {readAB (swapSeqRev.step start [])}"
+  IO.println s!"swapComb        {readAB (swapComb.settle start)}"
+  IO.println s!"swapCombRev     {readAB (swapCombRev.settle start)}"
+  let loops (m : Module) := m.settleOrder.unresolved.map (fun (s : Signal) => s.name)
+  IO.println s!"loops           chainComb {loops chainComb} chainCombRev {loops chainCombRev} \
+    swapComb {loops swapComb} swapCombRev {loops swapCombRev}"
+
+-- A testbench reaches a design only through its inputs. Driving `a` is refused, by `Module.step`
+-- and by both simulators in this package; `CircuitHdlTest/Circt.lean` checks the netlist's.
+/--
+info: step: the testbench drives 'a', which is not an input; a design is reached only through its inputs
+sim:  the testbench drives 'a', which is not an input; a design is reached only through its inputs
+fast: the testbench drives 'a', which is not an input; a design is reached only through its inputs
+-/
+#guard_msgs in #eval do
+  let ins : State := [(`a, Value.ofNat 1 1)]
+  let err (o : Option EvalError) := match o with | some e => e.render | none => "accepted"
+  IO.println s!"step: {err (match chainSeq.step chainSeq.initState ins with
+    | .error e => some e | .ok _ => none)}"
+  let s := chainSeq.sim
+  IO.println s!"sim:  {err (s.error (s.stepClock `clk s.init ins))}"
+  let f := chainSeq.fastSim
+  IO.println s!"fast: {err (f.error (f.stepClock `clk f.init ins))}"
+
 /-! ### An ALU
 
 `CircuitHdl.Examples.Alu`, which was not expressible before this operator set existed: it

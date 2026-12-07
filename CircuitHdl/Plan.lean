@@ -905,14 +905,18 @@ The array **is** the representation, so `encode` runs once for `init` and `write
 on this path. Converting at every call instead would cost `O(state words)` four times a tick,
 which on a design whose state is mostly memory is most of the run -- and grows with the memory's
 depth while the interpreter under it does not. -/
-def Plan.simOf (m : Module) (p : Plan) : Sim where
-  Rep := Except EvalError (Array Nat)
-  init := p.layout.encode m.initState
-  query := fun arr x => arr.toOption.bind fun a => p.layout.cellAt a x
-  error := fun arr => match arr with | .error e => some e | .ok _ => none
-  settle := fun arr inputs => arr.bind fun a => do p.settle (← p.layout.drive a inputs)
-  stepClock := fun clk arr inputs => arr.bind fun a => do
-    p.stepClock clk (← p.layout.drive a inputs)
+def Plan.simOf (m : Module) (p : Plan) : Sim :=
+  let ins := m.drivable
+  { Rep := Except EvalError (Array Nat)
+    init := p.layout.encode m.initState
+    query := fun arr x => arr.toOption.bind fun a => p.layout.cellAt a x
+    error := fun arr => match arr with | .error e => some e | .ok _ => none
+    settle := fun arr inputs => arr.bind fun a => do
+      checkDriven ins inputs
+      p.settle (← p.layout.drive a inputs)
+    stepClock := fun clk arr inputs => arr.bind fun a => do
+      checkDriven ins inputs
+      p.stepClock clk (← p.layout.drive a inputs) }
 
 /-- The compiled evaluator, as a `Sim`.
 

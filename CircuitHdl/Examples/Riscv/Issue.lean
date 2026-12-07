@@ -151,12 +151,14 @@ module! riscvIssue #[]
 
   -- A load still in EX, whose value no forwarding path can supply this cycle.
   wire luHit[3] : 1;
-  for k < 3 {
-    assign luHit[k] = 0;
-    for j < 3 {
-      assign luHit[k] = luHit[k]
-        | (de_valid[j] & de_isLoad[j] & (de_rd[j] != 0)
-           & ((de_rd[j] == id_rs1[k]) | (de_rd[j] == id_rs2[k])));
+  always_comb {
+    for k < 3 {
+      luHit[k] = 0;
+      for j < 3 {
+        luHit[k] = luHit[k]
+          | (de_valid[j] & de_isLoad[j] & (de_rd[j] != 0)
+             & ((de_rd[j] == id_rs1[k]) | (de_rd[j] == id_rs2[k])));
+      }
     }
   }
 
@@ -165,14 +167,16 @@ module! riscvIssue #[]
   -- no forwarding path for a comparand and deliberately so -- it would be a third select at
   -- the EX operands and a third dimension on every sweep in `CircuitHdlTest/Riscv/Issue.lean`.
   wire casWait[3] : 1;
-  for k < 3 {
-    assign casWait[k] = 0;
-    for j < 3 {
-      assign casWait[k] = casWait[k]
-        | (id_isCas[k] & (id_rd[k] != 0)
-           & ( (deLive[j] & (de_rd[j] == id_rd[k]))
-             | (emLive[j] & (em_rd[j] == id_rd[k]))
-             | (mwLive[j] & (mw_rd[j] == id_rd[k])) ));
+  always_comb {
+    for k < 3 {
+      casWait[k] = 0;
+      for j < 3 {
+        casWait[k] = casWait[k]
+          | (id_isCas[k] & (id_rd[k] != 0)
+             & ( (deLive[j] & (de_rd[j] == id_rd[k]))
+               | (emLive[j] & (em_rd[j] == id_rd[k]))
+               | (mwLive[j] & (mw_rd[j] == id_rd[k])) ));
+      }
     }
   }
 
@@ -187,29 +191,34 @@ module! riscvIssue #[]
 
   /- ### Where each operand comes from
 
-  Oldest first, so the last write wins and the winner is the newest producer. -/
+  Oldest first, so the last write wins and the winner is the newest producer. Each of these
+  assigns a signal several times, which is legal only inside one `always_comb` block. -/
 
-  for k < 3 {
-    assign fwdA[k] = 0;
-    assign fwdB[k] = 0;
-    for j < 3 {
-      assign fwdA[k] = (mwLive[j] & (mw_rd[j] == de_rs1[k])) ? (4 + j) : fwdA[k];
-      assign fwdB[k] = (mwLive[j] & (mw_rd[j] == de_rs2[k])) ? (4 + j) : fwdB[k];
-    }
-    for j < 3 {
-      assign fwdA[k] = (emLive[j] & (em_rd[j] == de_rs1[k])) ? (1 + j) : fwdA[k];
-      assign fwdB[k] = (emLive[j] & (em_rd[j] == de_rs2[k])) ? (1 + j) : fwdB[k];
+  always_comb {
+    for k < 3 {
+      fwdA[k] = 0;
+      fwdB[k] = 0;
+      for j < 3 {
+        fwdA[k] = (mwLive[j] & (mw_rd[j] == de_rs1[k])) ? (4 + j) : fwdA[k];
+        fwdB[k] = (mwLive[j] & (mw_rd[j] == de_rs2[k])) ? (4 + j) : fwdB[k];
+      }
+      for j < 3 {
+        fwdA[k] = (emLive[j] & (em_rd[j] == de_rs1[k])) ? (1 + j) : fwdA[k];
+        fwdB[k] = (emLive[j] & (em_rd[j] == de_rs2[k])) ? (1 + j) : fwdB[k];
+      }
     }
   }
 
   -- The ID bypass, standing in for a write-first register file as it does in the scalar unit:
   -- a write landing at this edge is invisible to a read taken before it.
-  for k < 3 {
-    assign bypA[k] = 0;
-    assign bypB[k] = 0;
-    for j < 3 {
-      assign bypA[k] = (mwLive[j] & (mw_rd[j] == id_rs1[k])) ? (1 + j) : bypA[k];
-      assign bypB[k] = (mwLive[j] & (mw_rd[j] == id_rs2[k])) ? (1 + j) : bypB[k];
+  always_comb {
+    for k < 3 {
+      bypA[k] = 0;
+      bypB[k] = 0;
+      for j < 3 {
+        bypA[k] = (mwLive[j] & (mw_rd[j] == id_rs1[k])) ? (1 + j) : bypA[k];
+        bypB[k] = (mwLive[j] & (mw_rd[j] == id_rs2[k])) ? (1 + j) : bypB[k];
+      }
     }
   }
 

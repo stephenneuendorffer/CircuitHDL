@@ -21,6 +21,23 @@ module swaps its registers or collapses them:
 
 Keeping the pair together is the point: either module alone would be consistent with the wrong
 semantics, and only the contrast pins it down.
+
+**Neither swap can be tested as a circuit**, which is why `chainSeq` and `chainComb` follow them.
+`swapSeq` has no input but its clock, so it powers up at zero and swaps zero with zero; a test has
+to write its registers directly, which no circuit can be made to do from outside. `swapComb` is
+worse: with no clock it is two wires driving each other, a combinational loop with no input, and
+every state where `a = b` is consistent. The answer the evaluator gives depends on the wires
+keeping a value across a settle and on `CircuitHdl.SettleOrder` falling back to source order on
+the cycle. The lowering gives a different answer: `a = b` reads `b` before anything in the IR
+defines it, takes the undriven-read fallback, and emits both outputs as a constant zero -- so no
+loop reaches the netlist, and the two semantics disagree whenever the wires do not start at zero.
+Both designs stay, as what they are: a swap that cannot be loaded, and the design for which
+`SettleOrder.unresolved` is non-empty.
+
+The chain pair makes the same contrast with neither defect. The statements are again identical,
+`a = x; b = a;`, and the only input is `x`, so every simulator can drive both and observe the
+difference: clocked, `b` takes the *old* `a` and the pair is a two-stage shift register; blocking,
+`b` reads the `a` the first statement just wrote and follows `x` with no delay.
 -/
 
 namespace CircuitHdl
@@ -44,8 +61,8 @@ module! swapSeq #[] (clk : 1) -> (a : 1, b : 1) {
   reg a : 1;
   reg b : 1;
   always @(posedge clk) {
-    assign a = b;
-    assign b = a;
+    a = b;
+    b = a;
   }
 }
 
@@ -54,19 +71,75 @@ module! swapSeq #[] (clk : 1) -> (a : 1, b : 1) {
 Verilog equivalent:
 
 ```verilog
-module swapComb(input clk, output reg a, b);
-  always @* begin
+module swapComb(input clk, output logic a, b);
+  always_comb begin
     a = b;
     b = a;
   end
 endmodule
 ```
--/
+
+One `always_comb` block, as the Verilog is one block: two loose `assign`s would be two continuous
+assignments facing each other, a different design. And `wire`, not `reg`, since nothing here is
+clocked -- Verilog-2001 spelled this `output reg` because `always @*` demanded it, which is
+exactly the conflation a declared kind now rules out. -/
 module! swapComb #[] (clk : 1) -> (a : 1, b : 1) {
+  wire a : 1;
+  wire b : 1;
+  always_comb {
+    a = b;
+    b = a;
+  }
+}
+
+/-- Two registers in a chain: `b` takes the value `a` held before the edge.
+
+Verilog equivalent:
+
+```verilog
+module chainSeq(input clk, x, output reg a, b);
+  always @(posedge clk) begin
+    a <= x;
+    b <= a;
+  end
+endmodule
+```
+
+A two-stage shift register. Writing the statements in the other order changes nothing, since
+every right-hand side reads the state at the edge. -/
+module! chainSeq #[] (clk : 1, x : 1) -> (a : 1, b : 1) {
   reg a : 1;
   reg b : 1;
-  assign a = b;
-  assign b = a;
+  always @(posedge clk) {
+    a = x;
+    b = a;
+  }
+}
+
+/-- The same two statements with no clock: `b` reads the `a` just written, so both follow `x`.
+
+Verilog equivalent:
+
+```verilog
+module chainComb(input x, output logic a, b);
+  always_comb begin
+    a = x;
+    b = a;
+  end
+endmodule
+```
+
+**Here order is where this language and Verilog part company.** Verilog runs a block's blocking
+assignments in the order written, so `b = a; a = x;` reads `a` before the block writes it and
+leaves `b` holding a stale value -- a latch in simulation, and a simulation/synthesis mismatch any
+lint flags. `CircuitHdl.SettleOrder` sorts a block's statements by what they read, and `a` has one
+driver, so the reversed block runs `a = x` first and `b` follows `x` either way. Pinned in
+`CircuitHdlTest/Semantics.lean`. -/
+module! chainComb #[] (x : 1) -> (a : 1, b : 1) {
+  always_comb {
+    a = x;
+    b = a;
+  }
 }
 
 end CircuitHdl

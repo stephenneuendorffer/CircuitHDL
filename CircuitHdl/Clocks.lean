@@ -23,28 +23,10 @@ namespace CircuitHdl
 
 open Lean
 
-/-! ### What a process writes -/
+/-! ### What a process writes
 
-mutual
-
-/-- Every signal or memory a statement assigns, including inside both branches of an `if`.
-
-Both branches count: a register assigned on only one path still belongs to this process's clock,
-because the path taken is a run-time matter and the clock is not. -/
-def Stmt.targets : Stmt → List Signal
-  | .assign x _ => [.sig x]
-  | .store m _ _ _ => [.sig m]
-  | .setElem a _ _ i _ => [.elem a i]
-  | .setDyn a _ _ _ _ => [.elem a []]
-  -- An array copy writes everything the destination prefix covers.
-  | .assignArr dst _ => [dst.signal]
-  | .if_ _ t f => Stmt.targetsList t ++ Stmt.targetsList f
-
-def Stmt.targetsList : List Stmt → List Signal
-  | [] => []
-  | s :: rest => s.targets ++ Stmt.targetsList rest
-
-end
+`Stmt.targets` lives in `CircuitHdl.Core`, because assembling a module needs it: each process is
+stamped with the declared kinds of what it writes. -/
 
 /-- Every signal a process writes. -/
 def Process.targets (p : Process) : List Signal := Stmt.targetsList p.body

@@ -273,14 +273,14 @@ module! riscv #[] (clk : 1, rst : 1, instr : 32, drdata : 64)
   assign we = isOp | isOpImm | isLui | isAuipc | isJal | isJalr | isLoad | isCas;
 
   always @(posedge clk) {
-    assign pcr = rst ? 0 : nextPc;
+    pcr = rst ? 0 : nextPc;
 
     for i < 32 {
       if #(i == 0) {
         -- `x0` reads as zero in every state, including after a write addressed to it.
-        assign x[i] = 0;
+        x[i] = 0;
       } else {
-        assign x[i] = rst ? 0 : ((we & (rd == i)) ? wbval : x[i]);
+        x[i] = rst ? 0 : ((we & (rd == i)) ? wbval : x[i]);
       }
     }
   }

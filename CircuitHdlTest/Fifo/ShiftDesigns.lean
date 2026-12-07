@@ -97,11 +97,11 @@ def shiftFifoOffByOne : Module :=
     assign rfire = m.valid & m.ready;
     assign widx = count;
     always @(posedge clk) {
-      assign count = rst ? 0 : count + (wfire ? 1 : 0) + (rfire ? 7 : 0);
+      count = rst ? 0 : count + (wfire ? 1 : 0) + (rfire ? 7 : 0);
       for i < 3 {
-        assign r[i] = rst ? 0 : ((wfire & (widx == i)) ? s.data : (rfire ? r[#(i + 1)] : r[i]));
+        r[i] = rst ? 0 : ((wfire & (widx == i)) ? s.data : (rfire ? r[#(i + 1)] : r[i]));
       }
-      assign r[3] = rst ? 0 : ((wfire & (widx == 3)) ? s.data : r[3]);
+      r[3] = rst ? 0 : ((wfire & (widx == 3)) ? s.data : r[3]);
     }
   }
 
@@ -127,11 +127,11 @@ def shiftFifoLateData : Module :=
     assign rfire = m.valid & m.ready;
     assign widx = count + (rfire ? 7 : 0);
     always @(posedge clk) {
-      assign count = rst ? 0 : count + (wfire ? 1 : 0) + (rfire ? 7 : 0);
+      count = rst ? 0 : count + (wfire ? 1 : 0) + (rfire ? 7 : 0);
       for i < 3 {
-        assign r[i] = rst ? 0 : ((wfire & (widx == i)) ? s.data : (rfire ? r[#(i + 1)] : r[i]));
+        r[i] = rst ? 0 : ((wfire & (widx == i)) ? s.data : (rfire ? r[#(i + 1)] : r[i]));
       }
-      assign r[3] = rst ? 0 : ((wfire & (widx == 3)) ? s.data : r[3]);
+      r[3] = rst ? 0 : ((wfire & (widx == 3)) ? s.data : r[3]);
     }
   }
 
@@ -151,11 +151,11 @@ def shiftFifoResetKeepsCount : Module :=
     assign widx = count + (rfire ? 7 : 0);
     always @(posedge clk) {
       -- The reset is missing from `count`, so it holds through reset.
-      assign count = count + (wfire ? 1 : 0) + (rfire ? 7 : 0);
+      count = count + (wfire ? 1 : 0) + (rfire ? 7 : 0);
       for i < 3 {
-        assign r[i] = rst ? 0 : ((wfire & (widx == i)) ? s.data : (rfire ? r[#(i + 1)] : r[i]));
+        r[i] = rst ? 0 : ((wfire & (widx == i)) ? s.data : (rfire ? r[#(i + 1)] : r[i]));
       }
-      assign r[3] = rst ? 0 : ((wfire & (widx == 3)) ? s.data : r[3]);
+      r[3] = rst ? 0 : ((wfire & (widx == 3)) ? s.data : r[3]);
     }
   }
 

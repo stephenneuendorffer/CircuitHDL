@@ -86,7 +86,7 @@ module! regFile #[(depth dw aw : Nat)]
 
   always @(posedge clk) {
     for i < depth {
-      assign r[i] = rst ? 0 : ((we & (wa == i)) ? wd : r[i]);
+      r[i] = rst ? 0 : ((we & (wa == i)) ? wd : r[i]);
     }
   }
 }

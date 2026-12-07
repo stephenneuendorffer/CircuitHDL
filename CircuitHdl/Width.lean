@@ -5,6 +5,7 @@
 -- (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
 
 import CircuitHdl.Core
+import CircuitHdl.Clocks
 
 /-!
 Width analysis for the circuit HDL.
@@ -42,6 +43,8 @@ structure Ctx where
   list declares it. -/
   arrays : ArrEnv := []
   mems : MemEnv := []
+  /-- Which declarations are `reg` and which `wire`. -/
+  kinds : List (Name × DeclKind) := []
   deriving Repr
 
 /-- So that a bare environment can stand in for a context where no memories or inputs matter --
@@ -96,6 +99,23 @@ inductive CheckError where
   -- Legality
   /-- An assignment whose target is an input port. -/
   | assignToInput : Name → CheckError
+  /-- A signal two processes both drive. Every signal has exactly one driving process: a
+  continuous assignment, an `always_comb` block, an `always` block, or one of an instance's
+  connections. Assigning a signal more than once is legal *within* a block -- blocking in
+  `always_comb`, last write wins in `always` -- and nowhere else. The strings say which two
+  processes, since processes have no names to give. -/
+  | multipleDrivers : Signal → (first second : String) → CheckError
+  /-- A signal assigned in a process of the wrong kind for its declaration: a `reg` outside an
+  `always` block, or a `wire` inside one. The string says which process. -/
+  | wrongRegion : Signal → DeclKind → (proc : String) → CheckError
+  /-- An instance output bound to a `reg`. A port connection drives what it is bound to, and a
+  connection is not an assignment in a clocked block, so what it drives has to be a `wire`. -/
+  | regBoundToOutput : (inst : Name) → (port : String) → (target : Name) → CheckError
+  /-- An instance output bound to one of this module's own inputs. An input is driven from
+  outside and by nothing inside, so a connection writing one is a second driver on a wire the
+  parent already drives. `Stmt.check` would refuse the flattened connection anyway, as
+  `assignToInput`; this reports it at the binding, naming the instance and port responsible. -/
+  | outputBoundToInput : (inst : Name) → (port : String) → (target : Name) → CheckError
   -- Inference
   /-- A width the surface syntax cannot pin down, such as a bare literal in a concatenation.
   Only the macro raises this; every node in the AST already carries its width. -/
@@ -113,6 +133,11 @@ namespace CheckError
 
 /-- `3` renders as `3 bits`, but `1` as `1 bit`. -/
 private def bits (n : Nat) : String := if n = 1 then "1 bit" else s!"{n} bits"
+
+/-- A signal as the source spells it: `x`, `r[1][2]`, or `r` for a whole array. -/
+private def signal : Signal → String
+  | .sig x => toString x
+  | .elem a idx => toString a ++ String.join (idx.map fun i => s!"[{i}]")
 
 def render : CheckError → String
   | unbound x => s!"unknown signal '{x}'; it is not a declared input, output, reg or wire"
@@ -137,6 +162,22 @@ def render : CheckError → String
   | litOverflow w n => s!"literal {n} does not fit in {bits w}"
   | sliceRange hi lo w => s!"slice [{hi}:{lo}] is out of range for a {w}-bit value"
   | assignToInput x => s!"cannot assign to '{x}': it is an input port"
+  | wrongRegion x .reg proc =>
+      s!"'{signal x}' is declared reg but assigned in {proc}. A reg is assigned only inside an \
+         `always` block; declare it wire, or move the assignment"
+  | wrongRegion x .wire proc =>
+      s!"'{signal x}' is declared wire but assigned in {proc}. A wire is assigned only by \
+         `assign` or inside `always_comb`; declare it reg, or move the assignment"
+  | regBoundToOutput inst port target =>
+      s!"instance '{inst}' drives '{target}' from its output '{port}', but '{target}' is declared \
+         reg. A port connection drives a wire: declare '{target}' wire"
+  | outputBoundToInput inst port target =>
+      s!"instance '{inst}' drives '{target}' from its output '{port}', but '{target}' is an \
+         input port, which only this module's parent may drive"
+  | multipleDrivers x first second =>
+      s!"'{signal x}' is driven by two processes, {first} and {second}. A signal is assigned \
+         in exactly one process: put repeated combinational assignments inside one \
+         `always_comb` block"
   | indeterminate what =>
       s!"cannot infer a width for {what}; give it one with an ascription, as in (3 : 8)"
   | notStatic what => s!"this has to be fixed before the design runs, and it is not: {what}"
@@ -165,6 +206,10 @@ inductive EvalError where
   /-- A zero divisor. The `String` is the operator, `/` or `%`. CIRCT makes this *poison*; this
   evaluator has none, so it refuses, which is the same choice `indexOutOfRange` makes. -/
   | divideByZero : String → EvalError
+  /-- A testbench driving a name that is not one of the design's inputs. A design is reached only
+  through its inputs: driving a register or a wire would set state no circuit could be put in from
+  outside, and a test that does so tests a circuit that cannot be built. -/
+  | notAnInput : Name → EvalError
   deriving Repr, DecidableEq
 
 namespace EvalError
@@ -177,6 +222,9 @@ def render : EvalError → String
   | dimOutOfRange m k i d =>
       s!"index {i} is out of range for dimension {k} of '{m}', which has {d} elements"
   | divideByZero sym => s!"the right operand of {sym} is zero"
+  | notAnInput x =>
+      s!"the testbench drives '{x}', which is not an input; a design is reached only through its \
+         inputs"
 
 instance : ToString EvalError := ⟨render⟩
 
@@ -426,6 +474,13 @@ the real port unbound -- silently disconnecting a signal -- and a width mismatch
 against an inlined operand rather than against the port. -/
 def InstInfo.check (ctx : Ctx) (i : InstInfo) : Except CheckError Unit :=
   i.bindings.forM fun (port, target) => do
+    -- An output bound to an input or to a `reg`: the connection drives it, an input is driven
+    -- only from outside, and a connection is not a clocked assignment. Asked before anything
+    -- else, since every later question is about widths.
+    if !(i.inputs.contains port.name) then
+      if let some x := boundName? target then
+        if ctx.inputs.contains x then .error (.outputBoundToInput i.name port.render x)
+        if ctx.kinds.lookup x == some .reg then .error (.regBoundToOutput i.name port.render x)
     -- An array binding is checked against the port's *declaration* rather than against a width:
     -- what has to agree is the shape, and only `Port.count` knows it.
     if let BindTarget.arr r := target then
@@ -456,6 +511,12 @@ def InstInfo.check (ctx : Ctx) (i : InstInfo) : Except CheckError Unit :=
     -- Handled above, before a width is asked for.
     | BindTarget.arr _ => .ok ()
 where
+  /-- The declaration a binding writes into, if it writes into one. -/
+  boundName? : BindTarget → Option Name
+    | .sig x => some x
+    | .elem a .. => some a
+    | .arr r => some r.name
+    | .expr _ => none
   /-- The width of the port a binding names, against the submodule's own declarations.
 
   An element binding is range-checked here, which the flat port list could not do: `.i[9].valid`
@@ -479,12 +540,59 @@ Fails exactly where `Module.declEnv` does, so a name declared twice at disagreei
 reported here rather than by whichever rule reaches it first. -/
 def Module.ctx? (m : Module) : Except CheckError Ctx := do
   let env ← m.declEnv
-  .ok { env := env, inputs := (m.inputs.map Port.name), arrays := m.allArrays, mems := m.mems }
+  .ok { env := env, inputs := (m.inputs.map Port.name), arrays := m.allArrays, mems := m.mems,
+        kinds := m.kinds }
 
-/-- Check every process in a module against its declarations, and every instance's bindings. -/
+/-- What a process is, for an error message: processes have no names. -/
+def Process.describe (p : Process) : String :=
+  match p.kind, p.sensitivity with
+  | .sequential, ev :: _ => s!"the `always` block on '{ev.signal}'"
+  | .sequential, [] => "an `always` block"
+  | .combinational, _ => "a combinational process"
+
+/-- Every signal is driven by exactly one process.
+
+Two writes *overlap* by `Signal.overlaps`, so the rule is per element where the index is static --
+SystemVerilog's longest-static-prefix rule. That granularity is not a nicety: a mesh is sixteen
+instances each driving its own slice of one link array, and a write with a dynamic index claims
+the whole array because it may touch any element of it.
+
+Pairwise over processes, which is quadratic in the number of targets. A `Std.HashMap` keyed by
+name would not be, and is not used because a hash map does not reduce in the kernel at all --
+see `AGENTS.md` -- and `Module.check` is the function the "provable for all sizes" ambition is
+aimed at. -/
+def Module.checkDrivers (m : Module) : Except CheckError Unit :=
+  go (m.body.map fun p => (p, p.targets))
+where
+  go : List (Process × List Signal) → Except CheckError Unit
+    | [] => .ok ()
+    | (p, ts) :: rest => do
+        for (q, us) in rest do
+          for t in ts do
+            if us.any (·.overlaps t) then throw (.multipleDrivers t p.describe q.describe)
+        go rest
+
+/-- Every process assigns only what its own module declared to be of its kind: a `reg` inside an
+`always` block, a `wire` outside one.
+
+Read off `Process.declared` rather than `m.kinds`, because the stamp was taken by the module that
+wrote the process. That is what checks a submodule's statements against the submodule's
+declarations from inside the parent, and what leaves a parent's `wire` bound to an instance's
+registered output alone. -/
+def Module.checkKinds (m : Module) : Except CheckError Unit :=
+  m.body.forM fun p =>
+    p.declared.forM fun (s, k) =>
+      match k, p.kind with
+      | .reg, .combinational | .wire, .sequential => .error (.wrongRegion s k p.describe)
+      | _, _ => .ok ()
+
+/-- Check every process in a module against its declarations, every instance's bindings, that no
+signal has two driving processes, and that each is assigned in a process of its declared kind. -/
 def Module.check (m : Module) : Except CheckError Unit := do
   let ctx ← m.ctx?
   m.insts.forM (InstInfo.check ctx)
   m.body.forM (Process.check ctx)
+  m.checkDrivers
+  m.checkKinds
 
 end CircuitHdl

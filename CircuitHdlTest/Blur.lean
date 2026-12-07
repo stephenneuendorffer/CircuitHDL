@@ -276,7 +276,7 @@ cannot establish about itself.
 /-- `m.valid` raised and withdrawn on alternate ticks, with no transfer in between. -/
 module! flakyValid #[] (clk : 1, rst : 1, slave s : axis 24) -> (master m : axis 24) {
   reg tick : 1;
-  always @(posedge clk) { assign tick = rst ? 0 : ~tick; }
+  always @(posedge clk) { tick = rst ? 0 : ~tick; }
   assign s.ready = 0;
   assign m.valid = tick;
   assign m.data = 7;
@@ -285,7 +285,7 @@ module! flakyValid #[] (clk : 1, rst : 1, slave s : axis 24) -> (master m : axis
 /-- `m.valid` held high, correctly, while `m.data` moves underneath it. -/
 module! flakyData #[] (clk : 1, rst : 1, slave s : axis 24) -> (master m : axis 24) {
   reg n : 24;
-  always @(posedge clk) { assign n = rst ? 0 : n + 1; }
+  always @(posedge clk) { n = rst ? 0 : n + 1; }
   assign s.ready = 0;
   assign m.valid = 1;
   assign m.data = n;
@@ -529,30 +529,30 @@ module! blurBent #[(imgW imgH cw : Nat) (bug : BlurBug)
   assign result = {px[2], px[1], px[0]};
 
   always @(posedge clk) {
-    assign oval = rst ? 0 : (adv ? haveOut : (m.ready ? 0 : oval));
-    assign odata = rst ? 0 : (adv ? result : odata);
-    assign k = rst ? 0 : (adv ? ((k == total - 1) ? 0 : k + 1) : k);
+    oval = rst ? 0 : (adv ? haveOut : (m.ready ? 0 : oval));
+    odata = rst ? 0 : (adv ? result : odata);
+    k = rst ? 0 : (adv ? ((k == total - 1) ? 0 : k + 1) : k);
     if noColReset(bug) {
-      assign col = rst ? 0 : (adv ? ((col == imgW - 1) ? 0 : col + 1) : col);
+      col = rst ? 0 : (adv ? ((col == imgW - 1) ? 0 : col + 1) : col);
     } else {
-      assign col =
+      col =
         rst ? 0 : (adv ? ((k == total - 1) ? 0 : ((col == imgW - 1) ? 0 : col + 1)) : col);
     }
-    assign wcol = rst ? 0 : (adv ? col : wcol);
+    wcol = rst ? 0 : (adv ? col : wcol);
 
     for i < 3 {
-      assign w[i][0] = rst ? 0 : (adv ? w[i][1] : w[i][0]);
-      assign w[i][1] = rst ? 0 : (adv ? w[i][2] : w[i][1]);
-      assign w[i][2] = rst ? 0 : (adv ? cv[i] : w[i][2]);
+      w[i][0] = rst ? 0 : (adv ? w[i][1] : w[i][0]);
+      w[i][1] = rst ? 0 : (adv ? w[i][2] : w[i][1]);
+      w[i][2] = rst ? 0 : (adv ? cv[i] : w[i][2]);
     }
 
     if wen {
       if swapLines(bug) {
-        assign lb1[col] = s.data;
-        assign lb0[col] = up1;
+        lb1[col] = s.data;
+        lb0[col] = up1;
       } else {
-        assign lb1[col] = up1;
-        assign lb0[col] = s.data;
+        lb1[col] = up1;
+        lb0[col] = s.data;
       }
     } else { }
   }

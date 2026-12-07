@@ -436,75 +436,75 @@ module! riscvPipelinedWith #[(hz : Module)]
   always @(posedge clk) {
     -- A taken branch redirects; a stall holds the fetch pointer so the same instruction is
     -- fetched again next tick.
-    assign pc = rst ? 0 : (taken ? target : (holdF ? pc : pc + 4));
+    pc = rst ? 0 : (taken ? target : (holdF ? pc : pc + 4));
 
     -- `flushIF` rather than `taken`: the policy unit decides which stages a redirect kills, and
     -- reading `taken` here instead would leave that decision stated in two places. It was
     -- written that way first, and the `.flushOne` control was *clean* as a result -- the unit's
     -- `flushIF` output had no reader, so breaking it changed nothing. A control that cannot
     -- fail is what found it.
-    assign fd_valid = rst ? 0 : (flushIF ? 0 : (holdF ? fd_valid : 1));
-    assign fd_pc = (rst | holdF) ? fd_pc : pc;
+    fd_valid = rst ? 0 : (flushIF ? 0 : (holdF ? fd_valid : 1));
+    fd_pc = (rst | holdF) ? fd_pc : pc;
     -- The buffer catches whatever is on the port while ID is stalled, and `fd_held` routes ID
     -- to it next cycle. `idInstr` rather than `instr` so a stall lasting two cycles keeps the
     -- word it started with.
-    assign fd_instr = idInstr;
-    assign fd_held = rst ? 0 : (flushIF ? 0 : holdF);
+    fd_instr = idInstr;
+    fd_held = rst ? 0 : (flushIF ? 0 : holdF);
 
     -- ID/EX takes a bubble on a flush *and* on a stall: the stalled instruction stays in ID, so
     -- EX has nothing to do next tick.
-    assign de_valid = rst ? 0 : (holdD ? de_valid : ((flushID | stall) ? 0 : fd_valid));
-    assign de_pc = holdD ? de_pc : (fd_pc);
-    assign de_rs1 = holdD ? de_rs1 : (rs1);
-    assign de_rs2 = holdD ? de_rs2 : (rs2);
-    assign de_rd = holdD ? de_rd : (rd);
-    assign de_a = holdD ? de_a : (idA);
-    assign de_b = holdD ? de_b : (idB);
-    assign de_imm = holdD ? de_imm : (imm);
-    assign de_aluOp = holdD ? de_aluOp : (idAluOp);
-    assign de_f3 = holdD ? de_f3 : (f3);
-    assign de_isOp = holdD ? de_isOp : (isOp);
-    assign de_isLui = holdD ? de_isLui : (isLui);
-    assign de_isAuipc = holdD ? de_isAuipc : (isAuipc);
-    assign de_isJal = holdD ? de_isJal : (isJal);
-    assign de_isJalr = holdD ? de_isJalr : (isJalr);
-    assign de_isBr = holdD ? de_isBr : (isBr);
-    assign de_isLoad = holdD ? de_isLoad : (isLoad);
-    assign de_isStore = holdD ? de_isStore : (isStore);
-    assign de_isCas = holdD ? de_isCas : (isCas);
-    assign de_isDiv = holdD ? de_isDiv : (isDiv);
-    assign de_isCzero = holdD ? de_isCzero : (isCzero);
-    assign de_c = holdD ? de_c : (x[rd]);
-    assign de_we = holdD ? de_we : (idWe);
+    de_valid = rst ? 0 : (holdD ? de_valid : ((flushID | stall) ? 0 : fd_valid));
+    de_pc = holdD ? de_pc : (fd_pc);
+    de_rs1 = holdD ? de_rs1 : (rs1);
+    de_rs2 = holdD ? de_rs2 : (rs2);
+    de_rd = holdD ? de_rd : (rd);
+    de_a = holdD ? de_a : (idA);
+    de_b = holdD ? de_b : (idB);
+    de_imm = holdD ? de_imm : (imm);
+    de_aluOp = holdD ? de_aluOp : (idAluOp);
+    de_f3 = holdD ? de_f3 : (f3);
+    de_isOp = holdD ? de_isOp : (isOp);
+    de_isLui = holdD ? de_isLui : (isLui);
+    de_isAuipc = holdD ? de_isAuipc : (isAuipc);
+    de_isJal = holdD ? de_isJal : (isJal);
+    de_isJalr = holdD ? de_isJalr : (isJalr);
+    de_isBr = holdD ? de_isBr : (isBr);
+    de_isLoad = holdD ? de_isLoad : (isLoad);
+    de_isStore = holdD ? de_isStore : (isStore);
+    de_isCas = holdD ? de_isCas : (isCas);
+    de_isDiv = holdD ? de_isDiv : (isDiv);
+    de_isCzero = holdD ? de_isCzero : (isCzero);
+    de_c = holdD ? de_c : (x[rd]);
+    de_we = holdD ? de_we : (idWe);
 
-    assign em_valid = rst ? 0 : (memBusy ? em_valid : (exBusy ? 0 : de_valid));
-    assign em_pc = holdD ? em_pc : (de_pc);
-    assign em_rd = holdD ? em_rd : (de_rd);
-    assign em_we = holdD ? em_we : (de_we);
-    assign em_isLoad = holdD ? em_isLoad : (de_isLoad);
-    assign em_isStore = holdD ? em_isStore : (de_isStore);
-    assign em_isCas = holdD ? em_isCas : (de_isCas);
-    assign em_c = holdD ? em_c : (de_c);
-    assign em_isLink = holdD ? em_isLink : (de_isJal | de_isJalr);
-    assign em_aluY = holdD ? em_aluY : (exY);
-    assign em_link = holdD ? em_link : (exLink);
-    assign em_sdata = holdD ? em_sdata : (exB);
+    em_valid = rst ? 0 : (memBusy ? em_valid : (exBusy ? 0 : de_valid));
+    em_pc = holdD ? em_pc : (de_pc);
+    em_rd = holdD ? em_rd : (de_rd);
+    em_we = holdD ? em_we : (de_we);
+    em_isLoad = holdD ? em_isLoad : (de_isLoad);
+    em_isStore = holdD ? em_isStore : (de_isStore);
+    em_isCas = holdD ? em_isCas : (de_isCas);
+    em_c = holdD ? em_c : (de_c);
+    em_isLink = holdD ? em_isLink : (de_isJal | de_isJalr);
+    em_aluY = holdD ? em_aluY : (exY);
+    em_link = holdD ? em_link : (exLink);
+    em_sdata = holdD ? em_sdata : (exB);
 
-    assign mw_valid = rst ? 0 : (memBusy ? 0 : em_valid);
-    assign mw_pc = em_pc;
-    assign mw_rd = em_rd;
-    assign mw_we = em_we;
-    assign mw_val = memVal;
-    assign mw_isLoad = em_isLoad & ~em_isCas;
+    mw_valid = rst ? 0 : (memBusy ? 0 : em_valid);
+    mw_pc = em_pc;
+    mw_rd = em_rd;
+    mw_we = em_we;
+    mw_val = memVal;
+    mw_isLoad = em_isLoad & ~em_isCas;
     -- One tick in phase zero, then back, so an atomic takes exactly two.
-    assign casPhase = rst ? 0 : memBusy;
+    casPhase = rst ? 0 : memBusy;
 
     for i < 32 {
       if #(i == 0) {
         -- `x0` reads as zero in every state, including after a write addressed to it.
-        assign x[i] = 0;
+        x[i] = 0;
       } else {
-        assign x[i] = rst ? 0 : ((mw_valid & mw_we & (mw_rd == i)) ? wbVal : x[i]);
+        x[i] = rst ? 0 : ((mw_valid & mw_we & (mw_rd == i)) ? wbVal : x[i]);
       }
     }
   }

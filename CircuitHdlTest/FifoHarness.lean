@@ -345,6 +345,10 @@ structure VeirBridge where
   blank : Veir.Netlist.State
   /-- Register widths, parallel to `info.regs`. -/
   regWidths : Array Nat
+  /-- The names a testbench may drive, `Module.drivable` of the source module. Needed because
+  `decode` reads the registers back out of the state the inputs were applied to, so without the
+  check a driven register name would set the netlist's register too. -/
+  drivable : List Name
 
 /-- Turn a `seq.firreg` or `seq.firmem` name attribute back into the declaration it came from.
 
@@ -408,7 +412,8 @@ def VeirBridge.ofVeir (m : Module) (ctx : Veir.WfIRContext Veir.OpCode)
     let some cur := blank.regs[op.id]? | none
     regWidths := regWidths.push (match cur with | .int w _ => w | _ => 0)
   return { ctx, info, inputs := m.inputSignals.toArray, outputs := m.outputSignals.toArray,
-           regKeys, memNames, arrays := m.allArrays.toArray, blank, regWidths }
+           regKeys, memNames, arrays := m.allArrays.toArray, blank, regWidths,
+           drivable := m.drivable }
 
 def VeirBridge.of (m : Module) : Option VeirBridge := do
   let .ok (ctx, top) := m.toVeir | none
@@ -526,12 +531,14 @@ def VeirBridge.sim (b : VeirBridge) : Sim :=
               | some (_, mt) => List.replicate mt.depth (Value.ofNat mt.width 0)
               | none => []))))
     settle := fun σ inputs => σ.bind fun σ => do
+      checkDriven b.drivable inputs
       let σ := σ.apply inputs
       let some (args, st) := decode b σ | .error fail
       let some (vals, defined, _) := Veir.Netlist.settle b.ctx b.info args st | .error fail
       let some σ' := encode b st args vals defined σ | .error fail
       return σ'
     stepClock := fun clk σ inputs => σ.bind fun σ => do
+      checkDriven b.drivable inputs
       let σ := σ.apply inputs
       let some (args, st) := decode b σ | .error fail
       let some clkIdx := b.inputs.findIdx? (·.1 == Signal.sig clk) | .error fail

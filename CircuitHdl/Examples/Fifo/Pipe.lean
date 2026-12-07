@@ -103,26 +103,26 @@ module! pipeFifo4 #[(dw : Nat)] (clk : 1, rst : 1, slave s : axis dw) -> (master
 
   always @(posedge clk) {
     if rst {
-      assign v0 = 0;
-      assign v1 = 0;
-      assign v2 = 0;
-      assign v3 = 0;
-      assign r0 = 0;
-      assign r1 = 0;
-      assign r2 = 0;
-      assign r3 = 0;
+      v0 = 0;
+      v1 = 0;
+      v2 = 0;
+      v3 = 0;
+      r0 = 0;
+      r1 = 0;
+      r2 = 0;
+      r3 = 0;
     } else {
       -- Every stage moves together or none does. There is no per-stage enable, which is what
       -- makes a bubble permanent once it exists.
-      assign v0 = advance ? v1 : v0;
-      assign v1 = advance ? v2 : v1;
-      assign v2 = advance ? v3 : v2;
-      assign v3 = advance ? wfire : v3;
-      assign r0 = advance ? r1 : r0;
-      assign r1 = advance ? r2 : r1;
-      assign r2 = advance ? r3 : r2;
+      v0 = advance ? v1 : v0;
+      v1 = advance ? v2 : v1;
+      v2 = advance ? v3 : v2;
+      v3 = advance ? wfire : v3;
+      r0 = advance ? r1 : r0;
+      r1 = advance ? r2 : r1;
+      r2 = advance ? r3 : r2;
       -- `wfire` already implies `advance`, so this needs no second guard.
-      assign r3 = wfire ? s.data : r3;
+      r3 = wfire ? s.data : r3;
     }
   }
 }

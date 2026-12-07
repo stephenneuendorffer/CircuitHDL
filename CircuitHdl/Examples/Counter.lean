@@ -41,8 +41,8 @@ endmodule
 module! counter #[] (clk : 1, rst : 1) -> (q : 8) {
   reg q : 8;
   always @(posedge clk) {
-    if rst { assign q = 0; }
-    else   { assign q = q + 1; }
+    if rst { q = 0; }
+    else   { q = q + 1; }
   }
 }
 

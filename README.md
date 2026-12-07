@@ -53,7 +53,7 @@ design would be — there are no hand-built `Module` literals here:
 | `Examples/Counter.lean` | A counter with reset: one register, and every width inferred from `reg q : 8;`. |
 | `Examples/Alu.lean` | Add / and / or / compare, selected by a mux chain. The example that needs the whole expression language. |
 | `Examples/Shifter.lean` | Nibble selection and rotation: slices and concatenation. |
-| `Examples/Swap.lean` | `swapSeq` and `swapComb` — identical statements, clocked and unclocked. |
+| `Examples/Swap.lean` | `swapSeq` and `swapComb` — identical statements, clocked and unclocked — and `chainSeq` and `chainComb`, the same contrast driven through an input. |
 | `Examples/Fifo/Async.lean` | An asynchronous FIFO with AXI valid/ready ports: two clocks, gray-coded pointers, two-flop synchronizers. |
 | `Examples/Fifo/Shift.lean` | The same interface built the opposite way: one clock, no memory, data moves instead of pointers. Its depth is a parameter, over an array of registers. |
 | `Examples/RegFile.lean` | Storage addressed by a value: two read ports as mux chains over an array, one write port as a decoder. |
@@ -114,10 +114,45 @@ and is lowered through a bracketed term entry point, following the pattern used 
 > which rewrites *every* identifier in the file, including the `Expr.var` it generates, and loops
 > until the elaborator hits its recursion limit. A dedicated category cannot do that.
 
-A module body may mix register declarations, clocked blocks, and loose statements. Loose statements
-are gathered into a single combinational process; each `always` block becomes its own sequential
-process. That partitioning lives in `Module.ofItems` as ordinary Lean rather than in the macro, so
-it stays readable and testable on its own.
+A module body may mix register declarations, clocked blocks, combinational blocks and loose
+statements. Each loose statement is a combinational process of its own -- a continuous assignment,
+as in Verilog -- each `always_comb { .. }` block is one combinational process, and each `always`
+block one sequential process. That partitioning lives in `Module.ofItems` as ordinary Lean rather
+than in the macro, so it stays readable and testable on its own.
+
+**Every signal is driven by exactly one process**, and `Module.check` enforces it. Assigning a
+signal more than once is legal only inside one block, so an accumulation needs `always_comb`:
+
+```lean
+always_comb {
+  s = 0;
+  for i < 4 { s = s + v[i]; }
+}
+```
+
+Written loose, the same statements are five processes driving `s`, and the check refuses them. The
+rule is per element where an array index is static -- SystemVerilog's longest-static-prefix rule --
+which is what lets sixteen mesh switches each drive their own slice of one link array. Each of an
+instance's port connections is a process too, so two instances bound to one output are two
+drivers.
+
+**A `reg` is assigned only in an `always` block, and a `wire` only by `assign` or in
+`always_comb`.** The declaration says which a signal is, and `Module.check` holds every assignment
+to it. An output the body does not redeclare is a `wire`, so an output a clocked block drives is
+redeclared `reg`, as `counter`'s `q` is. A port connection is not an assignment in a clocked
+block, so an instance's output may be bound to a `wire` and not to a `reg` -- even when the
+instance drives it from a register, which is how every mesh link is wired.
+
+**`assign` exists only at module level.** It marks a continuous assignment, which is a process of
+its own, so inside a block it would say something false. Inside `always` and `always_comb` an
+assignment is `x = e;`, and each spelling is refused where the other belongs. The bare form means
+non-blocking in `always` and blocking in `always_comb`, which is Verilog's `<=` and `=` with the
+choice made by the block rather than by the operator.
+
+**A hardware `if` is a block statement too.** At module level a choice between values is a
+ternary, `assign x = c ? a : b;`, since a continuous assignment drives one signal from one
+expression. The elaboration-time forms -- `if #(..)` and `if isEdge(..)` -- build nothing and are
+legal anywhere, which is what lets a generated design choose between instances.
 
 ### Operators
 
@@ -169,7 +204,7 @@ space between `@(` and `posedge` will not parse. That is deliberate: splitting i
 
 Declarations are the single source of truth for widths. The target of an assignment fixes the
 expected width, which is pushed down through the expression — so `reg q : 8;` is what makes
-`assign q = q + 1;` produce `Expr.add 8 (Expr.var `q) (Expr.lit 8 1)`, with the literal taking its
+`q = q + 1;` in its `always` block produce `Expr.add 8 (Expr.var `q) (Expr.lit 8 1)`, with the literal taking its
 width from the context rather than defaulting.
 
 `assign x : w = e` pins a width explicitly. The ascription is itself checked against the
@@ -188,8 +223,10 @@ Both share `CheckError`, so their messages agree, and the test file asserts that
 the macro also pass `Module.check` — which is what keeps the two from drifting apart.
 
 Beyond width equality, the analysis rejects a literal too large for its width, a reference to an
-undeclared signal, an assignment whose target is an input port, a name declared twice with
-disagreeing widths, and a clock that is not a declared 1-bit signal. A name may legitimately be
+undeclared signal, an assignment whose target is an input port -- by a statement or by binding
+an instance's output to it -- a name declared twice with
+disagreeing widths, a clock that is not a declared 1-bit signal, a signal driven by two processes,
+and a `reg` or `wire` assigned in a block of the other kind. A name may legitimately be
 declared more than once — in `counterExample`, `q` is both an output and a reg — provided the widths
 agree.
 
@@ -212,8 +249,10 @@ evaluates to.
 
 This is where the `ProcKind` split in the AST stops being cosmetic:
 
-- A **combinational** process runs its statements in order, each assignment immediately visible to
-  the statements after it.
+- A **combinational** process uses blocking semantics: each assignment is immediately visible to
+  the statements that read it. The statements run in **dependency order** rather than as
+  written -- `CircuitHdl.SettleOrder` sorts them by what they read -- so a statement reading a
+  signal waits for the one driving it wherever the two sit in the block.
 - A **sequential** process uses Verilog's non-blocking semantics. Every right-hand side — and every
   `if` condition — is evaluated against the state as it was at the clock edge, and all updates land
   together at the end.
@@ -221,12 +260,34 @@ This is where the `ProcKind` split in the AST stops being cosmetic:
 So the same two statements mean different things in the two kinds of block:
 
 ```lean
-always @(posedge clk) { assign a = b; assign b = a; }   -- swaps a and b
-assign a = b; assign b = a;                            -- both end up holding b's old value
+always @(posedge clk) { a = b; b = a; }   -- swaps a and b
+always_comb           { a = b; b = a; }   -- both end up holding b's old value
 ```
 
 The pair is `Examples/Swap.lean`, and both halves are run in `CircuitHdlTest/Semantics.lean`; the
 contrast is what pins the semantics down.
+
+Neither swap can be tested as a circuit, though. `swapSeq` has no input but its clock, so nothing
+can load it; `swapComb` is two wires driving each other, a loop with no input whose answer depends
+on what the wires held. `chainSeq` and `chainComb` make the contrast through an input:
+
+```lean
+always @(posedge clk) { a = x; b = a; }   -- b takes the old a: a two-stage shift register
+always_comb           { a = x; b = a; }   -- b reads the new a: both follow x at once
+```
+
+**Writing the statements the other way round** separates three cases, all pinned:
+
+| block | `b = a; a = x;` |
+|---|---|
+| `always` | unchanged -- every right-hand side reads the state at the edge |
+| `always_comb` | unchanged -- the sort runs `a = x` first, since `a` has one driver |
+| `always_comb`, run as written | `b` lags `x` by a tick -- what Verilog's blocking assignment gives |
+
+The last row is where this language and Verilog differ: Verilog runs blocking assignments in
+textual order, so a read before the write sees a stale value. Around a genuine loop the sort has
+nothing to go on and falls back to source order, so reversing `swapComb`'s statements does change
+its answer: both wires end up holding `a`'s old value instead of `b`'s.
 
 ### Running a module
 
@@ -234,6 +295,10 @@ contrast is what pins the semantics down.
 again. Settling on both sides is what a simulator does, and it is what makes the returned state
 consistent — the outputs reflect the registers as they are *after* the tick. `Module.run` folds
 `step` over a list of input vectors, one per tick.
+
+**A testbench drives inputs and nothing else.** `Module.step` and every `Sim` refuse a driven name
+that is not an input port, since setting a register or a wire directly puts the design in a state
+no circuit could be put into from outside.
 
 ```lean
 #guard counterTrace (List.replicate 4 tick) = some [1, 2, 3, 4]
@@ -251,7 +316,7 @@ definition itself, with the parameters on the module rather than on a `def` wrap
 ```lean
 module! counter #[(w : Nat)] (clk : 1) -> (q : w) {
   reg q : w;
-  always @(posedge clk) { assign q = q + 1; }
+  always @(posedge clk) { q = q + 1; }
 }
 ```
 
@@ -321,7 +386,7 @@ slice [9:2] is out of range for a 8-bit value
 ```
 memory m[4] : 8;         -- 4 words of 8 bits
 m[addr]                  -- read
-assign m[addr] = d;      -- write
+m[addr] = d;             -- write, inside an `always` block
 ```
 
 A memory has its own keyword because `reg m[4] : 8;` means something else — an array of four
@@ -338,21 +403,23 @@ Whether an address is in range depends on the value it evaluates to, so it is ch
 rather than statically, and an out-of-range access is an error rather than wrapping — a pointer bug
 should surface, not silently alias. This is the one failure `EvalError` adds over `CheckError`.
 
-`wire x : w;` is accepted as a **synonym for `reg`**. It reads better for the intermediate
-combinational signals a design accumulates, but the AST does not distinguish the two; this is a
-surface alias, not real `wire` support.
+`wire x : w;` declares a combinational signal and `reg x : w;` a clocked one, and the two are
+distinct in the AST (`Item.wire` against `Item.reg`): which one a signal is decides where it may be
+assigned, as the section on processes says. Both lower the same way -- the lowering reads how a
+signal is driven -- so the declaration is a constraint the check enforces rather than a choice of
+hardware.
 
 ### Arrays, and the generate loop
 
 ```
 reg r[depth] : dw;       -- `depth` registers, each independently driven
-wire a[4] : 8;           -- the same, as wires
+wire a[4] : 8;           -- four combinational signals
 reg g[4][4] : 8;         -- sixteen, in a shape
 r[0]   r[i]   r[#(n-1)]  -- one element, chosen before the design runs
 r[addr]                  -- a mux chain over every element
 g[i][j]  g[row][col]     -- the same two, a dimension at a time
 g[1]                     -- a *row*: an array, not a value
-for i < (depth - 1) { assign r[i] = r[#(i + 1)]; }
+for i < (depth - 1) { r[i] = r[#(i + 1)]; }   -- inside an `always` block
 ```
 
 An array has a **shape**, and every index is checked against its own dimension. That is not the
@@ -571,8 +638,8 @@ endmodule
 module! counter #[] (clk : 1, rst : 1) -> (q : 8) {
   reg q : 8;
   always @(posedge clk) {
-    if rst { assign q = 0; }
-    else   { assign q = q + 1; }
+    if rst { q = 0; }
+    else   { q = q + 1; }
   }
 }
 ```
@@ -814,7 +881,7 @@ running the tests.
 
 ## Next steps
 
-1. ~~a real parser for `module`, `wire`, `reg`, and `always` syntax~~ — done, except `wire`
+1. ~~a real parser for `module`, `wire`, `reg`, and `always` syntax~~ — done
 2. ~~width checking during elaboration~~ — done
 3. ~~a small denotational semantics for expressions and procedural blocks, over core `BitVec`~~ — done
 4. ~~lowering to an MLIR/SSA-style internal form, with the CIRCT dialects the natural target~~ —

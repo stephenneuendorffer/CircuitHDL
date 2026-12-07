@@ -26,8 +26,8 @@ open Lean
 
 module! raced #[] (ca : 1, cb : 1) -> (q : 1) {
   reg q : 1;
-  always @(posedge ca) { assign q = 1; }
-  always @(posedge cb) { assign q = 0; }
+  always @(posedge ca) { q = 1; }
+  always @(posedge cb) { q = 0; }
 }
 
 #guard !raced.singleClocked
@@ -37,8 +37,8 @@ module! raced #[] (ca : 1, cb : 1) -> (q : 1) {
 module! racedMem #[] (ca : 1, cb : 1, d : 8) -> (y : 1) {
   memory m[4] : 8;
   assign y = ca;
-  always @(posedge ca) { assign m[(0 : 2)] = d; }
-  always @(posedge cb) { assign m[(1 : 2)] = d; }
+  always @(posedge ca) { m[(0 : 2)] = d; }
+  always @(posedge cb) { m[(1 : 2)] = d; }
 }
 
 #guard !racedMem.singleClocked
@@ -50,8 +50,8 @@ module! racedMem #[] (ca : 1, cb : 1, d : 8) -> (y : 1) {
 module! twoDomains #[] (ca : 1, cb : 1) -> (qa : 4, qb : 4) {
   reg qa : 4;
   reg qb : 4;
-  always @(posedge ca) { assign qa = qa + 1; }
-  always @(posedge cb) { assign qb = qb + 1; }
+  always @(posedge ca) { qa = qa + 1; }
+  always @(posedge cb) { qb = qb + 1; }
 }
 
 #guard twoDomains.singleClocked
@@ -61,8 +61,8 @@ module! twoDomains #[] (ca : 1, cb : 1) -> (qa : 4, qb : 4) {
 module! sameClockTwice #[] (clk : 1) -> (q : 4, r : 4) {
   reg q : 4;
   reg r : 4;
-  always @(posedge clk) { assign q = q + 1; }
-  always @(posedge clk) { assign r = r + 1; }
+  always @(posedge clk) { q = q + 1; }
+  always @(posedge clk) { r = r + 1; }
 }
 
 #guard sameClockTwice.singleClocked
@@ -86,7 +86,7 @@ module! noClock #[] (a : 1, b : 1) -> (y : 1) {
 -- branch runs is a run-time matter, the clock is not.
 module! condAssign #[] (clk : 1, c : 1) -> (q : 4) {
   reg q : 4;
-  always @(posedge clk) { if c { assign q = q + 1; } else { } }
+  always @(posedge clk) { if c { q = q + 1; } else { } }
 }
 #guard condAssign.clockDomains = [(`q, [`clk])]
 
@@ -94,7 +94,7 @@ module! condAssign #[] (clk : 1, c : 1) -> (q : 4) {
 module! nestedAssign #[] (clk : 1, c : 1, d : 1) -> (q : 4) {
   reg q : 4;
   always @(posedge clk) {
-    if c { if d { assign q = q + 1; } else { assign q = 0; } } else { }
+    if c { if d { q = q + 1; } else { q = 0; } } else { }
   }
 }
 
@@ -104,8 +104,8 @@ module! nestedAssign #[] (clk : 1, c : 1, d : 1) -> (q : 4) {
 module! bothEdges #[] (clk : 1) -> (q : 4, r : 4) {
   reg q : 4;
   reg r : 4;
-  always @(posedge clk) { assign q = q + 1; }
-  always @(negedge clk) { assign r = r + 1; }
+  always @(posedge clk) { q = q + 1; }
+  always @(negedge clk) { r = r + 1; }
 }
 
 #guard bothEdges.singleClocked
@@ -115,7 +115,7 @@ module! bothEdges #[] (clk : 1) -> (q : 4, r : 4) {
 -- This is what makes a synchronizer legal: `q2` reads `foreign` but only `clk` drives it.
 module! readsForeign #[] (clk : 1, foreign : 4) -> (q : 4) {
   reg q : 4;
-  always @(posedge clk) { assign q = foreign; }
+  always @(posedge clk) { q = foreign; }
 }
 
 #guard readsForeign.singleClocked

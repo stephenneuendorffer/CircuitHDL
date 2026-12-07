@@ -225,12 +225,12 @@ module! meshSwitch #[(cw fw : Nat)]
   always @(posedge clk) {
     -- Ternaries rather than an `if rst`, so the clock analysis sees a flat target list.
     for j < 5 {
-      assign alloc[j] = rst ? (0 : 1) : (alloc[j] ? ~rel[j] : anyReq[j]);
-      assign own[j] = rst ? (0 : 3) : (alloc[j] ? own[j] : sel[j]);
+      alloc[j] = rst ? (0 : 1) : (alloc[j] ? ~rel[j] : anyReq[j]);
+      own[j] = rst ? (0 : 3) : (alloc[j] ? own[j] : sel[j]);
       -- The output register fills on `take` and empties when the neighbour takes it. The two can
       -- never happen in the same cycle -- `take` requires `~full` -- so the arms do not overlap.
-      assign full[j] = rst ? (0 : 1) : (full[j] ? ~o[j].ready : take[j]);
-      assign obuf[j] = take[j] ? od[j] : obuf[j];
+      full[j] = rst ? (0 : 1) : (full[j] ? ~o[j].ready : take[j]);
+      obuf[j] = take[j] ? od[j] : obuf[j];
     }
   }
 }

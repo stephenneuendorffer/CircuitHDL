@@ -174,8 +174,9 @@ These are what make lowering bidirectional: the expected width says nothing abou
 
 /-- What `CircuitHdl.Examples.And2` must lower to, spelled out by hand.
 
-Note the body: the source has a single loose `assign` and no `always`, and that collects into one
-combinational process with an empty sensitivity list. -/
+Note the body: the source has a single loose `assign` and no `always`, and that is one
+combinational process with an empty sensitivity list. `y` is an output the body does not
+redeclare, so it is a `wire`, and the process carries that stamp. -/
 def and2Example : Module :=
   { name := Name.mkSimple "and2"
     inputs := [(Name.mkSimple "a", 1), (Name.mkSimple "b", 1)]
@@ -186,13 +187,15 @@ def and2Example : Module :=
          sensitivity := []
          body := [Stmt.assign (Name.mkSimple "y")
                     (Expr.bin .and 1 (Expr.var (Name.mkSimple "a"))
-                       (Expr.var (Name.mkSimple "b")))] }] }
+                       (Expr.var (Name.mkSimple "b")))]
+         declared := [(.sig (Name.mkSimple "y"), .wire)] }]
+    kinds := [(Name.mkSimple "y", .wire)] }
 
 example : and2 = and2Example := rfl
 
 #guard (Module.check and2Example).isOk
 
--- Several outputs, several loose statements: they share one combinational process.
+-- Several outputs, several loose statements, each a combinational process of its own.
 #guard (Module.check (module! adder (a : 1, b : 1) -> (sum : 1, carry : 1) {
   assign sum = a + b;
   assign carry = a & b;
@@ -219,7 +222,10 @@ def counterExample : Module :=
            [Stmt.if_ (Expr.var (Name.mkSimple "rst"))
              [Stmt.assign (Name.mkSimple "q") (Expr.lit 8 0)]
              [Stmt.assign (Name.mkSimple "q")
-                 (Expr.bin .add 8 (Expr.var (Name.mkSimple "q")) (Expr.lit 8 1))]] }] }
+                 (Expr.bin .add 8 (Expr.var (Name.mkSimple "q")) (Expr.lit 8 1))]]
+         -- Once per arm of the `if`, as `Stmt.targets` counts them.
+         declared := [(.sig (Name.mkSimple "q"), .reg), (.sig (Name.mkSimple "q"), .reg)] }]
+    kinds := [(Name.mkSimple "q", .reg)] }
 
 example : counter = counterExample := rfl
 
@@ -230,15 +236,30 @@ example :
     (module! counter (clk : 1, rst : 1) -> (q : 8) {
       reg q : 8;
       always @(posedge clk) {
-        if rst { assign q : 8 = 0; }
-        else   { assign q : 8 = q + 1; }
+        if rst { q : 8 = 0; }
+        else   { q : 8 = q + 1; }
       }
     }) = counterExample := rfl
 
 -- A module with no loose statements gets no combinational process.
 #guard (module! negedgeReg (clk : 1) -> (q : 1) {
   reg q : 1;
-  always @(negedge clk) { assign q = 1; }
+  always @(negedge clk) { q = 1; }
+}).body.length = 1
+
+-- Each loose statement is a process of its own, and an `always_comb` block is one however many
+-- statements it holds -- which is the boundary the single-driver rule counts.
+#guard (module! twoLoose (a : 8) -> (y : 8, z : 8) {
+  assign y = a;
+  assign z = a;
+}).body.length = 2
+
+#guard (module! oneBlock (a : 8) -> (y : 8, z : 8) {
+  always_comb {
+    y = a;
+    y = y + 1;
+    z = y;
+  }
 }).body.length = 1
 
 /-! ### Width errors
@@ -380,7 +401,7 @@ marker a parameter list and a port list cannot be told apart.
 
 module! paramCounter #[(w : Nat)] (clk : 1) -> (q : w) {
   reg q : w;
-  always @(posedge clk) { assign q = q + 1; }
+  always @(posedge clk) { q = q + 1; }
 }
 
 #guard (Module.check (paramCounter 8)).isOk
@@ -457,7 +478,7 @@ different circuits: a wire against a mux chain.
 module! arrDecl #[(depth dw : Nat)] (clk : 1, d : dw) -> (o : dw) {
   reg r[depth] : dw;
   assign o = r[0];
-  always @(posedge clk) { assign r[0] = d; }
+  always @(posedge clk) { r[0] = d; }
 }
 
 #guard (arrDecl 4 8).arrays = [(`r, [4], 8)]
@@ -487,7 +508,7 @@ module! arrDecl #[(depth dw : Nat)] (clk : 1, d : dw) -> (o : dw) {
 #guard ((module! memIdx (clk : 1, x : 4, i : 1) -> (y : 4) {
   memory a[2] : 4;
   assign y = a[i];
-  always @(posedge clk) { assign a[i] = x; }
+  always @(posedge clk) { a[i] = x; }
 }).body.flatMap Process.body).any (· matches Stmt.assign `y (Expr.index `a 4 _))
 
 /-- An array and a memory, indexed identically and told apart only by their declarations. -/
@@ -496,7 +517,7 @@ module! bothKinds #[] (clk : 1, i : 2) -> (fromArray : 8, fromMem : 8) {
   memory m[4] : 8;
   assign fromArray = arr[i];
   assign fromMem = m[i];
-  always @(posedge clk) { assign m[i] = 1; }
+  always @(posedge clk) { m[i] = 1; }
 }
 
 #guard bothKinds.arrays = [(`arr, [4], 8)]
@@ -508,17 +529,17 @@ module! bothKinds #[] (clk : 1, i : 2) -> (fromArray : 8, fromMem : 8) {
 module! loopForm #[] (clk : 1, d : 8) -> (o : 8) {
   reg r[4] : 8;
   assign o = r[3];
-  always @(posedge clk) { for i < 4 { assign r[i] = d; } }
+  always @(posedge clk) { for i < 4 { r[i] = d; } }
 }
 
 module! writtenOut #[] (clk : 1, d : 8) -> (o : 8) {
   reg r[4] : 8;
   assign o = r[3];
   always @(posedge clk) {
-    assign r[0] = d;
-    assign r[1] = d;
-    assign r[2] = d;
-    assign r[3] = d;
+    r[0] = d;
+    r[1] = d;
+    r[2] = d;
+    r[3] = d;
   }
 }
 
@@ -534,14 +555,16 @@ module! notGate #[] (a : 1) -> (y : 1) {
   assign y = ~a;
 }
 
-module! loopInsts #[] (p : 1, q : 1) -> (z : 1) {
-  for k < 3 { and2 u[k] (.a(p), .b(q), .y(z)); }
+#eval notGate
+
+module! loopInsts #[] (p : 1, q : 1) -> (z[3] : 1) {
+  for k < 3 { and2 u[k] (.a(p), .b(q), .y(z[k])); }
 }
 
-module! writtenInsts #[] (p : 1, q : 1) -> (z : 1) {
-  and2 u[0] (.a(p), .b(q), .y(z));
-  and2 u[1] (.a(p), .b(q), .y(z));
-  and2 u[2] (.a(p), .b(q), .y(z));
+module! writtenInsts #[] (p : 1, q : 1) -> (z[3] : 1) {
+  and2 u[0] (.a(p), .b(q), .y(z[0]));
+  and2 u[1] (.a(p), .b(q), .y(z[1]));
+  and2 u[2] (.a(p), .b(q), .y(z[2]));
 }
 
 /-- **Generating instances is the same as writing them out**, down to the instance names. -/
@@ -551,6 +574,156 @@ example : { loopInsts with name := `same } = { writtenInsts with name := `same }
 -- here: `` `u.0 `` is not name-literal syntax at all.
 #guard loopInsts.insts.map (·.name) = (List.range 3).map (indexedName `u)
 #guard (Module.check loopInsts).isOk
+
+-- The three instances once shared one output `z`, and `Module.check` passed it: three drivers on
+-- one wire, the last instance flattened silently winning. Each instance's `y` is a process of its
+-- own, so the single-driver rule names it now.
+module! sharedOut #[] (p : 1, q : 1) -> (z : 1) {
+  for k < 3 { and2 u[k] (.a(p), .b(q), .y(z)); }
+}
+
+/--
+info: "'z' is driven by two processes, a combinational process and a combinational process. A signal is assigned in exactly one process: put repeated combinational assignments inside one `always_comb` block"
+-/
+#guard_msgs in #eval match sharedOut.check with | .ok () => "ok" | .error e => e.render
+
+/-! ### A declaration says which kind of process assigns it
+
+A `reg` is assigned only inside an `always` block and a `wire` only by `assign` or inside
+`always_comb`; an output the body does not redeclare is a `wire`, as a Verilog port is. Each
+process carries what *its own* module declared its targets to be, so the rule is judged per
+module even after flattening -- the last two cases below are the reason it has to be.
+-/
+
+private def checked (m : Module) : String :=
+  match m.check with | .ok () => "ok" | .error e => e.render
+
+module! regLoose #[] (a : 1) -> (y : 1) {
+  reg r : 1;
+  assign r = a;
+  assign y = r;
+}
+
+/--
+info: "'r' is declared reg but assigned in a combinational process. A reg is assigned only inside an `always` block; declare it wire, or move the assignment"
+-/
+#guard_msgs in #eval checked regLoose
+
+/--
+info: "'r' is declared reg but assigned in a combinational process. A reg is assigned only inside an `always` block; declare it wire, or move the assignment"
+-/
+#guard_msgs in #eval checked (module! regComb (a : 1) -> (y : 1) {
+  reg r : 1;
+  always_comb { r = a; }
+  assign y = r;
+})
+
+/--
+info: "'w' is declared wire but assigned in the `always` block on 'clk'. A wire is assigned only by `assign` or inside `always_comb`; declare it reg, or move the assignment"
+-/
+#guard_msgs in #eval checked (module! wireClocked (clk : 1, a : 1) -> (y : 1) {
+  wire w : 1;
+  always @(posedge clk) { w = a; }
+  assign y = w;
+})
+
+-- An output a clocked block drives has to be redeclared `reg`, which `counter` does.
+/--
+info: "'y' is declared wire but assigned in the `always` block on 'clk'. A wire is assigned only by `assign` or inside `always_comb`; declare it reg, or move the assignment"
+-/
+#guard_msgs in #eval checked (module! outClocked (clk : 1, a : 1) -> (y : 1) {
+  always @(posedge clk) { y = a; }
+})
+
+-- **A `wire` bound to an instance's registered output is legal**, though after flattening it is
+-- written by `counter`'s clocked process. That is how every mesh link is wired, and it is why the
+-- rule reads the stamp the writing module put on the process rather than the parent's table.
+/-- info: "ok" -/
+#guard_msgs in #eval checked (module! countWire (clk : 1, rst : 1) -> (y : 8) {
+  wire c : 8;
+  counter u (.clk(clk), .rst(rst), .q(c));
+  assign y = c;
+})
+
+-- A `reg` bound to one is not: a port connection is not an assignment in a clocked block.
+/--
+info: "instance 'u' drives 'c' from its output 'q', but 'c' is declared reg. A port connection drives a wire: declare 'c' wire"
+-/
+#guard_msgs in #eval checked (module! countReg (clk : 1, rst : 1) -> (y : 8) {
+  reg c : 8;
+  counter u (.clk(clk), .rst(rst), .q(c));
+  assign y = c;
+})
+
+-- **Nor may it drive one of this module's inputs**, which only the parent drives. `Stmt.check`
+-- would refuse the flattened connection as `assignToInput`; this names the instance and port.
+/--
+info: "instance 'u' drives 'a' from its output 'y', but 'a' is an input port, which only this module's parent may drive"
+-/
+#guard_msgs in #eval checked (module! intoInput (a : 1, b : 1) -> (y : 1) {
+  notGate u (.a(b), .y(a));
+  assign y = a;
+})
+
+-- **A submodule's violation is reported through its parent**, under the instance's name: the
+-- stamp is renamed with the process it rides on.
+/--
+info: "'u.r' is declared reg but assigned in a combinational process. A reg is assigned only inside an `always` block; declare it wire, or move the assignment"
+-/
+#guard_msgs in #eval checked (module! hostsBad (a : 1) -> (y : 1) {
+  regLoose u (.a(a), .y(y));
+})
+
+/-! ### `assign` is the module-level spelling
+
+Inside a block an assignment is `x = e;`. `assign` marks a continuous assignment, a process of its
+own, so it exists only outside blocks -- and each spelling is refused where the other belongs.
+-/
+
+/--
+error: inside an `always` or `always_comb` block an assignment is written `x = e;`: `assign` marks a continuous assignment, which exists only at module level
+-/
+#guard_msgs in
+example : Module := module! assignInBlock (clk : 1, a : 1) -> (y : 1) {
+  reg y : 1;
+  always @(posedge clk) { assign y = a; }
+}
+
+/--
+error: outside an `always` or `always_comb` block an assignment is a continuous one and is written `assign x = e;`
+-/
+#guard_msgs in
+example : Module := module! bareOutside (a : 1) -> (y : 1) {
+  y = a;
+}
+
+-- **A hardware `if` is a block statement too.** At module level a choice is a ternary; the
+-- elaboration-time `if #(..)` and `if f(..)` are generate-time and stay legal there.
+/--
+error: a hardware `if` exists only inside an `always` or `always_comb` block; at module level select a value with `assign x = c ? a : b;`
+-/
+#guard_msgs in
+example : Module := module! ifOutside (c : 1, a : 1, b : 1) -> (y : 1) {
+  if c { assign y = a; } else { assign y = b; }
+}
+
+-- The same choice in the two spellings that remain, which must agree on every input.
+private def selOut (m : Module) (c a b : Nat) : Option Nat :=
+  (m.settle (m.initState.apply [(`c, Value.ofNat 1 c), (`a, Value.ofNat 1 a),
+    (`b, Value.ofNat 1 b)])).toOption.bind (·.valueOf? `y)
+
+private def ifTernary : Module := module! ifTernary (c : 1, a : 1, b : 1) -> (y : 1) {
+  assign y = c ? a : b;
+}
+
+private def ifComb : Module := module! ifComb (c : 1, a : 1, b : 1) -> (y : 1) {
+  always_comb { if c { y = a; } else { y = b; } }
+}
+
+#guard (List.range 8).all fun n =>
+  let (c, a, b) := (n / 4, n / 2 % 2, n % 2)
+  selOut ifTernary c a b == some (if c == 1 then a else b)
+    && selOut ifComb c a b == selOut ifTernary c a b
 
 /-! A binding may name an **element** of an array, which is not a name at all -- a cell and an
 index -- so flattening maps it through `BindTarget` rather than by renaming. Without it a loop of
@@ -712,6 +885,17 @@ module! xbar #[(n dw : Nat)] (slave i[n] : handshake dw) -> (master o[n] : hands
 }
 
 #guard (Module.check (xbar 3 8)).isOk
+
+-- An input field is an input however it is reached: here the `rev` field of a master port, bound
+-- from a `rev` field of the instance's slave port, which is one of the instance's outputs.
+/--
+info: "instance 'u' drives 'm.ready' from its output 'i.ready[0]', but 'm.ready' is an input port, which only this module's parent may drive"
+-/
+#guard_msgs in #eval checked (module! intoRev (w : 1) -> (master m : handshake 1) {
+  (xbar 1 1) u (.i[0].valid(w), .i[0].data(w), .o[0].ready(w), .i[0].ready(m.ready));
+  assign m.valid = 0;
+  assign m.data = 0;
+})
 -- The `rev` field still faces the other way, one element at a time. Spelled with `indexedName`
 -- because `` `i.0.valid `` is not name-literal syntax: an indexed name is a `Name.num`, which is
 -- also why it cannot collide with anything a design declares.

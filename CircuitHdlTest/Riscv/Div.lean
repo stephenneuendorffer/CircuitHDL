@@ -246,23 +246,23 @@ module! riscvDivBent #[(bug : DivBug)]
   }
 
   always @(posedge clk) {
-    assign busy = rst ? 0 : (start ? 1 : (last ? 0 : busy));
+    busy = rst ? 0 : (start ? 1 : (last ? 0 : busy));
     if shortCount?(bug) {
-      assign cnt = rst ? 0 : (start ? 63 : (busy ? cnt - 1 : cnt));
+      cnt = rst ? 0 : (start ? 63 : (busy ? cnt - 1 : cnt));
     } else {
-      assign cnt = rst ? 0 : (start ? 64 : (busy ? cnt - 1 : cnt));
+      cnt = rst ? 0 : (start ? 64 : (busy ? cnt - 1 : cnt));
     }
-    assign doneR = rst ? 0 : (last ? 1 : ((take & doneR) ? 0 : doneR));
+    doneR = rst ? 0 : (last ? 1 : ((take & doneR) ? 0 : doneR));
 
-    assign num = start ? ua : (busy ? {num[62:0], qbit} : num);
-    assign rem = start ? 0 : (busy ? (ge ? (t - dvsr) : t) : rem);
-    assign dvsr = start ? {(0 : 1), ub} : dvsr;
+    num = start ? ua : (busy ? {num[62:0], qbit} : num);
+    rem = start ? 0 : (busy ? (ge ? (t - dvsr) : t) : rem);
+    dvsr = start ? {(0 : 1), ub} : dvsr;
 
-    assign negQ = start ? (aNeg ^ bNeg) : negQ;
-    assign negR = start ? aNeg : negR;
-    assign byZero = start ? (b == 0) : byZero;
-    assign dvnd = start ? a : dvnd;
-    assign wantRem = start ? remSel : wantRem;
+    negQ = start ? (aNeg ^ bNeg) : negQ;
+    negR = start ? aNeg : negR;
+    byZero = start ? (b == 0) : byZero;
+    dvnd = start ? a : dvnd;
+    wantRem = start ? remSel : wantRem;
   }
 }
 

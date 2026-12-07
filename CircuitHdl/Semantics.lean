@@ -638,6 +638,24 @@ def Module.initState (m : Module) : State :=
       if σ.any (·.1 == x) then σ else σ ++ [(x, Cell.mem (List.replicate d (Value.ofNat w 0)))])
     withArrays
 
+/-- The names a testbench may drive: the input ports, by declaration and at the boundary.
+
+Both spellings, because a testbench drives an array port either as one cell under the port's name
+or wire by wire under the names `Module.flatInputs` gives the boundary. -/
+def Module.drivable (m : Module) : List Name :=
+  m.inputs.map Port.name ++ m.flatInputs.map Prod.fst
+
+/-- Refuse a driven name that is not an input.
+
+Every simulator applies what a testbench drives by writing it into its state, and none of them
+used to ask what the name was -- so a testbench could set a register or a wire directly, and a
+test of a design no circuit could be put into from outside read as a passing test. `swapSeq` was
+tested that way, and `swapComb` too. Each `Sim` calls this before it applies anything. -/
+def checkDriven (drivable : List Name) (inputs : State) : Except EvalError Unit :=
+  match inputs.find? (fun (x, _) => !drivable.contains x) with
+  | some (x, _) => .error (.notAnInput x)
+  | none => .ok ()
+
 /-- Settle against an order that has already been computed.
 
 The order is a property of the *module*, so a simulator that settles thousands of times should
@@ -673,6 +691,7 @@ def Module.clockEdge (m : Module) (σ : State) : Except EvalError State :=
 Settling on both sides of the edge is what a simulator does, and it is what makes the state
 returned here consistent -- the outputs reflect the registers as they are *after* the tick. -/
 def Module.step (m : Module) (σ : State) (inputs : State) : Except EvalError State := do
+  checkDriven m.drivable inputs
   let σ ← m.settle (σ.apply inputs)
   let σ ← m.clockEdge σ
   m.settle σ
@@ -831,12 +850,16 @@ The representation is `Except EvalError State`, because `Module.settleWith` retu
 is then a `bind`, and the evaluator needs no wrapper of its own. -/
 def Module.sim (m : Module) : Sim :=
   let order := m.settleOrder
+  let ins := m.drivable
   { Rep := Except EvalError State
     init := .ok m.initState
     query := fun σ x => σ.toOption.bind (fun s => s.lookup x)
     error := fun σ => match σ with | .error e => some e | .ok _ => none
-    settle := fun σ inputs => σ.bind (fun s => Module.settleWith order (s.apply inputs))
+    settle := fun σ inputs => σ.bind (fun s => do
+      checkDriven ins inputs
+      Module.settleWith order (s.apply inputs))
     stepClock := fun clk σ inputs => σ.bind (fun s => do
+      checkDriven ins inputs
       let s ← Module.settleWith order (s.apply inputs)
       let s ← m.clockEdgeOn clk s
       Module.settleWith order s) }

@@ -43,7 +43,7 @@ module! grid #[] (clk : 1, we : 1, wr : 2, wc : 2, wd : 8, rr : 2, rc : 3) -> (r
   assign rd = g[rr][rc];
 
   always @(posedge clk) {
-    if we { assign g[wr][wc] = wd; } else { }
+    if we { g[wr][wc] = wd; } else { }
   }
 }
 

@@ -101,7 +101,8 @@ def importedBridge (src : String) : Option VeirBridge := do
     let some cur := blank.regs[op.id]? | none
     regWidths := regWidths.push (match cur with | .int w _ => w | _ => 0)
   return { ctx, info, inputs := shiftFifo4Inputs, outputs := shiftFifo4Outputs, regKeys,
-           memNames := #[], arrays := #[], blank, regWidths }
+           memNames := #[], arrays := #[], blank, regWidths,
+           drivable := shiftFifo4Inputs.toList.map (·.1.name) }
 
 /-- The registers the compiled module declares, by the name attribute each `seq.firreg` carries,
 with its width. -/
