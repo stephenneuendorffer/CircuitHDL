@@ -16,7 +16,7 @@ hand-written reference module beside it here. Since the reference modules spell 
 hand, a green round-trip is also proof that inference assigned the right widths.
 
 The reference structures live here rather than next to the designs on purpose: the explicit
-`Module` literal is an artefact of testing the lowering, and nothing but these tests wants to read
+`Module` literal is an artifact of testing the lowering, and nothing but these tests wants to read
 one. Examples elsewhere in the sketch are written in `module!` like any real design would be.
 
 The `Module.check` guards cross-check the two implementations of the width rules against each

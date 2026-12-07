@@ -26,7 +26,7 @@
 #    `llc --version` lists `x86` and `x86-64` and a `-mtriple=riscv64` invocation has no backend
 #    to reach. The same applies to the `llvm-mc` and `llvm-objdump` beside it, which is why
 #    every tool here is taken from ${LLVM_BIN} rather than from PATH inside the container;
-#  * the host's own packaged LLVM does target RISC-V, but pinning a committed artefact to
+#  * the host's own packaged LLVM does target RISC-V, but pinning a committed artifact to
 #    whatever one host's distribution ships makes it unreproducible anywhere else.
 #
 # **The LLVM version is not load-bearing for the output**: 15 and 18 produce byte-identical

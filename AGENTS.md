@@ -2763,7 +2763,7 @@ knowing. The CIRCT release ships its own `llc`, `llvm-mc` and `llvm-objdump`, an
 configured with the **X86 target alone** -- `llc --version` lists `x86` and `x86-64`, so a
 `-mtriple=riscv64` invocation has no backend to reach, which is why the script names
 `${LLVM_BIN}` explicitly rather than taking the tools off PATH inside the container. And the
-host's own packaged LLVM does target RISC-V, but pinning a committed artefact to whatever one
+host's own packaged LLVM does target RISC-V, but pinning a committed artifact to whatever one
 host's distribution ships makes it unreproducible anywhere else. `clang` cannot stand in for `llc`:
 the input at that point is MIR.
 

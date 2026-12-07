@@ -24,7 +24,7 @@ The releases that do ship it will not load on Ubuntu 22.04, and it is worth bein
 why, because the obvious reading is wrong. Measured with `readelf` on the published 1.164.0
 tarball:
 
-| Artefact | Requires | Host (glibc 2.35, libstdc++ 3.4.30) |
+| Artifact | Requires | Host (glibc 2.35, libstdc++ 3.4.30) |
 |---|---|---|
 | `bin/circt-verilog` | `GLIBC_2.34`, `GLIBCXX_3.4.29` | satisfied |
 | `bin/circt-verilog` | `GLIBC_ABI_DT_RELR`, `.relr.dyn` section | **not defined before glibc 2.36** |

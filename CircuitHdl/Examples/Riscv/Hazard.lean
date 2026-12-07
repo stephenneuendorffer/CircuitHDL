@@ -37,7 +37,7 @@ different place for each `k`:
 | 2 | WB | the MEM/WB register, `fwd = 2` |
 | 3 | retiring this tick | the MEM/WB register again, in **ID**, as `byp` |
 
-The third is the one a textbook core does not have, and its absence there is an artefact of
+The third is the one a textbook core does not have, and its absence there is an artifact of
 clocking rather than of architecture. A write-first register file writes in the first half of a
 cycle and reads in the second, so an instruction in ID sees a write happening in WB beside it.
 `CircuitHdl/Semantics.lean` has no half-cycle: a register takes its new value *at* the edge, so

@@ -59,7 +59,7 @@ def firrtlShiftFifo4OffByOne : String := include_str "Firrtl/ShiftFifo4OffByOne.
 -- **The boundary is what `shiftFifo4Inputs` and `shiftFifo4Outputs` claim it is.** Five inputs
 -- then three outputs, in exactly the order those two arrays name, with the widths the harness
 -- drives. Reordering the ports in the `.fir`, or changing a width, moves this report -- which is
--- the point, since the port map is a hand-written assertion about an artefact another tool
+-- the point, since the port map is a hand-written assertion about an artifact another tool
 -- produced and nothing else here would say which of the two had moved.
 /-- info: some
   #[("clk", 1, "in"), ("rst", 1, "in"), ("s_valid", 1, "in"), ("s_data", 8, "in"), ("m_ready", 1, "in"),
