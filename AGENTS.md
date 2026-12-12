@@ -492,21 +492,103 @@ brace-matching scan rather than assumed. `ifOutside` in `CircuitHdlTest/Syntax.l
 refusal and reddens when it is disabled; `ifTernary` against `ifComb` checks the two remaining
 spellings agree on all eight inputs.
 
+## Settling is a least fixed point over the combinational blocks
+
+At the start of every settle each **wire** is ⊥; registers, inputs and memories keep their values.
+The combinational blocks -- an `always_comb`, a loose `assign`, an instance connection -- run
+repeatedly, each as a unit with blocking assignment inside, until nothing changes. The lattice is
+flat and every operator **strict**: a statement reading a ⊥ leaves its targets ⊥, an `if` on a ⊥
+condition leaves both arms' targets ⊥. A value computed in a settle never changes, and a wire still
+⊥ at the end is `undefinedAfterSettle`. `Module.settle` in `CircuitHdl/Semantics.lean` is that,
+and it is the specification.
+
+**Two blocks reading each other's outputs is legal**, and is what the iteration is for: a handshake
+drives `valid` one way and `ready` the other. What cannot settle is a *wire* depending on itself.
+**The visiting order is an optimisation**: blocks are grouped into the strongly connected
+components of "B reads what A writes" and visited in topological order, ties broken by source
+order as `SettleOrder.of` breaks them, so only a cyclic component iterates. `Module.settlePasses`
+reports how many passes each one took, and `CircuitHdlTest/CombGraph.lean` pins 2 for a handshake
+and 3 for a three-block ring whose dependencies run against source order.
+
+**`Module.check` refuses the three ways a wire stays ⊥**, from a per-block dependency summary in
+`CircuitHdl/CombGraph.lean` -- which output depends on which input, following the block's blocking
+assignments:
+
+- **a loop**, reported as its path (`combinational loop: p -> q -> p`);
+- **a latch**, a wire some path through its block does not assign;
+- **an undriven wire**, read or declared, element by element for an array.
+
+With those refused, one pass in `Module.settleOrder` reaches the fixed point, which is what the
+compiled evaluator and the lowering each do. They track no ⊥, so this is the claim their agreement
+with `Module.settle` rests on, and both also refuse a non-empty `settleOrder.unresolved` in case the
+sort and the check ever disagree about what a loop is.
+
+Things that cost time or would have:
+
+- **No example design has a cyclic component**, measured over all of them, so every block in every
+  design runs exactly once and every design settles in one pass. The iteration is reached only by
+  the purpose-built tests.
+- **A `reg` a combinational block assigns is a wire** for this purpose, whatever it is declared.
+  `Module.heldNames` takes the declaration only for a `reg` nothing assigns, which keeps its
+  power-up value. Taking the declaration at its word made the hand-built modules in
+  `CircuitHdlTest/SettleOrder.lean` -- `Item.reg` for a combinational signal -- silently untracked.
+- **The mesh had 48 undriven wires per extent-4 instance of three arrays**: the dead stubs for
+  directions that lead to a neighbour, which nothing reads or drives. They would be ⊥, so they are
+  tied off now, and `settleOrder.steps` went 1920 to 2064. The lowered size did not move.
+- **A group of writes can cover a read.** `r[0] = 0; r[1] = 0; r[i] = d;` holds every element, so
+  the dynamic write's hold depends on the earlier writes and not on `r` from outside. Checking one
+  write at a time reported that block as the loop `r[0] -> r[0]`.
+- **A combinational memory write is not a wire.** The dependency summary treats a `store` as
+  holding the memory's other words, which is a self-dependency, so memories are excluded from the
+  loop graph; the lowering refuses such a write on its own account.
+- **An unbound instance input is an undriven wire.** `okElem` in `CircuitHdlTest/Syntax.lean`
+  bound one port of five and now ties the rest off.
+
+**What it costs.** `Module.check` on `mesh 4 13` spends about 140 ms on the three rules, after
+indexing the targets by name in a `NameMap` -- a balanced tree, not the `Std.HashMap` this file
+keeps out of `check`. With list scans it was 1.2 s. Per tick, pinned under `taskset -c 12`, both
+paths bound once:
+
+| design | single pass | fixed point | |
+|---|---|---|---|
+| `shiftFifo 4 8` | 108 us | 119 us | 1.10x |
+| `mesh 2 5` | 18.4 ms | 19.3 ms | 1.05x |
+| `riscvPipelined` | 8.67 ms | 9.21 ms | 1.06x |
+| `mesh 4 13` | 214 ms | 252 ms | 1.18x |
+
+The mesh read 283 ms on a first run and 252 ms on a second, against 215 ms and 214 ms for the
+single pass; quote the pair, not one figure.
+
+Mutations, each run:
+
+- **A skipped statement leaving its targets as they were** falsifies `twiceInCycle` alone, and as a
+  wrong answer rather than an error: the first pass ends with everything defined and the
+  iteration stops with `s = 1`, where 3 is right. The monotonicity check never sees it. Removing
+  the early exit as well makes the settle report `nonMonotone 's'`, which is the evidence that
+  check can fire at all.
+- **Non-strict operators** -- every read counted as defined -- falsifies ten pins across
+  `CombGraph`, `SettleOrder` and `Semantics`.
+- **An `if` contributing no dependency on its condition** falsifies `condLoop`'s check line alone.
+- **`Module.checkComb` accepting everything** falsifies the check pins and the `compile`/`check`
+  verdicts in `CircuitHdlTest/Plan.lean`, and leaves every settle pin standing.
+
 ## Combinational order, and the loop that used to hide in it
 
 `CircuitHdl/SettleOrder.lean` sorts a module's combinational statements into dependency order, and
-**both** `Module.settle` and `Module.toVeir` walk that order rather than source order. Before it
-existed, source order *was* the order, which is right exactly when the designer happened to write
-the datapath front to back. Every design here did, so nothing noticed for a long time.
+the compiled evaluator and `Module.toVeir` walk that order rather than source order.
+`Module.settle` walked it too until it became the fixed point above. Before it existed, source
+order *was* the order, which is right exactly when the designer happened to write the datapath
+front to back. Every design here did, so nothing noticed for a long time.
 
 `mesh` is the first design for which **no source order exists**, and the reason generalises: a
 switch drives `oJ.valid` downstream and reads `oJ.ready` back upstream, so for any two adjacent
 switches each must come before the other. The unit of ordering was the *process*, and a flattened
 instance is one process. Sorting at statement granularity fixes it.
 
-The failure was invisible from inside either semantics, which is the part worth remembering:
+The failure was invisible from inside either semantics, which is the part worth remembering. Under
+the fixed point the first row is a ⊥ and an error, but the lowering's is unchanged:
 
-| | undriven read returns | looks like |
+| | undriven read returned | looks like |
 |---|---|---|
 | `Module.settle` | the **previous** value | works, everything a tick late |
 | `Module.toVeir` | a **constant zero** (`lookupVal`'s fallback) | a disconnected wire |
@@ -597,11 +679,18 @@ earlier one waits for `t`, so without an edge between them the sort runs `s = 1`
 `s = t` land on top. Measured: `y` is 5 without the edges and 1 with them, `unresolved` empty both
 times, and blocking assignment says 1. `lateWrite` in `CircuitHdlTest/SettleOrder.lean`.
 
-One divergence is left and is pinned rather than fixed: a reader *between* two writes waits for
-every driver and so sees the last write rather than the one before it. Fixing that would mean the
-reader's position deciding which value it reads -- and position must **not** decide for a singly
-driven signal, which is the whole reason `reversed` settles in one pass. The two cases want
-opposite things and the single-driver one is the one every design is in.
+**A reader between two writes sees the one before it**, which it did not until the block boundary
+reached the sort. `SettleOrder.of` takes the blocks rather than a flat list, and a read in a block
+with an earlier write covering it binds to the earlier writes and makes every later write in the
+block wait for it -- a write-after-read edge. Any other read waits for every writer and sees the
+final value, which keeps `reversed` a one-pass design. A statement writing what it reads with
+nothing earlier in its block then waits for itself, and is the loop it always was.
+
+Two mutations of that, each measured, falsify `between`'s order pin and its compiled value in
+`CircuitHdlTest/SettleOrder.lean`: making every read wait for every writer again, and keeping the
+binding while dropping the write-after-read edges. The second is visible only because the read
+also waits for a signal driven after the block; without one the lowest-numbered tie-break runs the
+read first by luck. The emitted order of eighteen designs is identical either side of the change.
 
 #### The graph is built once, and the count comes from it
 
@@ -630,14 +719,14 @@ Unpinned, the same `mesh 4 13` figure came out 270 ms once and 2509 ms minutes l
 unchanged binary -- the NUMA swing the benchmarking section describes, met again. Pin the process
 before quoting any of these.
 
-### A genuine loop is reported, not fixed
+### A genuine loop is refused
 
 `SettleOrder.unresolved` names the signals no order could drive before they were read. It is empty
-for every design here except `swapComb`, which is a genuine two-statement cycle -- `a = b; b = a`
-with no clock -- and whose source-order fallback is exactly what Verilog's `always @*` does with
-it, so it is a design that works *through* the report rather than despite it; `CircuitHdlTest/SettleOrder.lean` builds two- and three-statement loops on
-purpose so the field is known to be reachable. `Module.check` does **not** consult it yet, and that
-is deliberate — no design has a loop, so the rule would be added without a case that exercises it.
+for every design here except `swapComb`, which is not a swap: `a = b; b = a` in one block assigns
+`b` its own value. `Module.check` refuses it as `b -> b`, before the sort is consulted, and the
+lowering and the compiled evaluator refuse a non-empty `unresolved` behind that.
+`CircuitHdlTest/SettleOrder.lean` builds two- and three-statement loops, and
+`CircuitHdlTest/CombGraph.lean` loops between blocks and through an `if` condition.
 
 **Two combinational modules facing each other is a loop even when each is obviously fine.** The
 first `meshSwitch` was combinational end to end: `oJ.data` a mux over the input flits, `iK.ready`
@@ -667,6 +756,9 @@ the shape where reading a whole state is cheap; `blur` below is the shape where 
 | `asyncFifo 4 8` | 13 | 0.154 | 0.051 | 3.0x |
 | `mesh 2 5` | 492 | 17.5 | 1.03 | 17x |
 | `mesh 4 13` | 1920 | 272 | 4.50 | 60x |
+
+These were measured when `Module.sim` was a single pass. The fixed point costs it between 1.05x and
+1.18x on top -- see the settling section -- and the mesh now carries 2064 statements, not 1920.
 
 **The gain scales with declarations, not with ticks**, because what it removes is a list walk per
 access: `State.get?` is a `List.lookup` and `State.setCell` a `List.map` over the whole state.
@@ -700,19 +792,17 @@ contrast without the swaps' defects, and `CircuitHdlTest/Semantics.lean` runs ea
 statements reversed. Measured:
 
 - `always`: reversing changes nothing.
-- `always_comb` with no cycle: reversing changes nothing, because `SettleOrder` sorts by
-  dataflow. Settled in source order, bypassing the sort, the reversed `chainComb` gives
-  **exactly `chainSeq`'s trace** -- `b` lags `x` by one tick -- which is what Verilog's textual
-  blocking order would do. That is a real divergence from SystemVerilog, and the one a lint calls
-  read-before-write.
-- `always_comb` around a cycle: reversing `swapComb` changes the answer from `(0, 0)` to `(1, 1)`
-  from `a = 1, b = 0`, because the sort falls back to source order.
+- `always_comb` with no cycle: reversing changes nothing. `b = a` reads the block's own `a` from
+  the previous pass, so the reversed block takes two passes and settles to the same values.
+  Run once in source order, the reversed `chainComb` gives **exactly `chainSeq`'s trace** -- `b`
+  lags `x` by one tick -- which is what Verilog's textual blocking order would do. That is a real
+  divergence from SystemVerilog, and the one a lint calls read-before-write.
+- `always_comb` around a cycle: `swapComb` and its reversal are both refused, and both settle to
+  `undefinedAfterSettle`.
 
-**The lowering and the evaluator disagree on `swapComb`.** The lowering reads `b` before anything
-defines it, takes `lookupVal`'s constant-zero fallback, and emits two constant outputs -- the
-printed IR is pinned in `CircuitHdlTest/Circt.lean`. No loop reaches `Veir.Netlist`. The evaluator
-settles to whatever `b` held. They agree from power-up only because both start at zero. This was
-first written up here as "`Veir.Netlist` refuses the loop", which running it disproved.
+**The lowering and the evaluator used to disagree on `swapComb`**: the lowering read `b` before
+anything defined it and emitted two constant zeros, and the evaluator settled to whatever `b`
+held. Neither runs now.
 
 ### `Sim` carries its own state representation
 
@@ -1245,7 +1335,7 @@ deliberately and `CircuitHdlTest/Mesh.lean` pins the loss, so the consequence ca
 unnoticed. Extents 2, 3 and 4 are exercised; 8 elaborates and is 64 switches, too slow for the
 suite.
 
-`mesh 4 13` is 1920 combinational statements and 320 registers, lowering to 7214
+`mesh 4 13` is 2064 combinational statements and 320 registers, lowering to 7214
 operations -- and **those are pinned**, in the `size` line of the report rather than in prose
 here. They were prose, and drifted by 160 without anything noticing: `flatAddr` accumulated a
 flat address from a zero constant, so every one-dimensional dynamic select carried a redundant
@@ -1455,6 +1545,19 @@ over the design's own statements and a **`#guard` pins `m.settleOrder.steps` aga
 `repr` rather than `==`, since `Stmt` derives only `Repr`. The pin is a test, in the same sense
 `CircuitHdlTest/SelectChain.lean` is one, and it is the check that fires if a design's statements
 stop being in dependency order as written.
+
+**`Module.settle` is a fixed point, so that list is one pass of it**, and the proofs reach it only
+through a second `#guard` beside each pin, `m.settlesAs σ steps`: the fixed point and one pass over
+the list agree. It holds because these designs pass `Module.check`, which is what makes one pass
+reach the fixed point, and it is a test rather than a theorem for the reason the order pin is.
+
+**It compares from two seeds of the wires, all zeros and all ones**, and one is not enough. The
+fixed point reads no wire's incoming value and a single pass reads it wherever the list fails to
+assign, so a missing statement shows only when its result differs from the seed. Measured, with
+each statement deleted in turn: comparing from the power-up state alone missed `ltu` in the ALU and
+eight of the divider's thirteen statements; seeding the divider's registers non-zero still missed
+three. With both seeds every deletion is caught in all three designs -- 16, 13 and 74 statements --
+since no value is both zero and all ones.
 
 The statement list itself is *derived*, not transcribed: `simp only [m, Module.ofItems,
 Item.processes, Item.processes.flushPending, ..]` unfolds a module into the list the surface

@@ -6,6 +6,7 @@
 
 import CircuitHdl.Core
 import CircuitHdl.Clocks
+import CircuitHdl.CombGraph
 
 /-!
 Width analysis for the circuit HDL.
@@ -116,6 +117,19 @@ inductive CheckError where
   parent already drives. `Stmt.check` would refuse the flattened connection anyway, as
   `assignToInput`; this reports it at the binding, naming the instance and port responsible. -/
   | outputBoundToInput : (inst : Name) → (port : String) → (target : Name) → CheckError
+  -- Combinational definedness. At the start of a tick every wire is ⊥ and the combinational
+  -- blocks run to a fixed point; each of these leaves some wire ⊥ at that fixed point.
+  /-- A signal whose value depends, within one tick, on itself. The path runs from the signal
+  through what each step depends on back to the signal. Two blocks reading each other's outputs
+  are not a loop by themselves -- a handshake drives `valid` one way and `ready` the other -- and
+  are reported only when some signal is on the path. -/
+  | combinationalLoop : List Signal → CheckError
+  /-- A signal a combinational block assigns on some paths through the block and not others. On
+  the others it keeps no value, since a wire holds nothing from one tick to the next: in hardware
+  that is a latch. The string says which block. -/
+  | unassignedOnSomePath : Signal → (proc : String) → CheckError
+  /-- A wire, or a wire element, that nothing drives. -/
+  | undriven : Signal → CheckError
   -- Inference
   /-- A width the surface syntax cannot pin down, such as a bare literal in a concatenation.
   Only the macro raises this; every node in the AST already carries its width. -/
@@ -129,15 +143,16 @@ inductive CheckError where
   | notStatic : String → CheckError
   deriving Repr, DecidableEq
 
+/-- A signal as the source spells it: `x`, `r[1][2]`, or `r` for a whole array. -/
+def Signal.source : Signal → String
+  | .sig x => toString x
+  | .elem a idx => toString a ++ String.join (idx.map fun i => s!"[{i}]")
+
 namespace CheckError
 
 /-- `3` renders as `3 bits`, but `1` as `1 bit`. -/
 private def bits (n : Nat) : String := if n = 1 then "1 bit" else s!"{n} bits"
 
-/-- A signal as the source spells it: `x`, `r[1][2]`, or `r` for a whole array. -/
-private def signal : Signal → String
-  | .sig x => toString x
-  | .elem a idx => toString a ++ String.join (idx.map fun i => s!"[{i}]")
 
 def render : CheckError → String
   | unbound x => s!"unknown signal '{x}'; it is not a declared input, output, reg or wire"
@@ -163,10 +178,10 @@ def render : CheckError → String
   | sliceRange hi lo w => s!"slice [{hi}:{lo}] is out of range for a {w}-bit value"
   | assignToInput x => s!"cannot assign to '{x}': it is an input port"
   | wrongRegion x .reg proc =>
-      s!"'{signal x}' is declared reg but assigned in {proc}. A reg is assigned only inside an \
+      s!"'{x.source}' is declared reg but assigned in {proc}. A reg is assigned only inside an \
          `always` block; declare it wire, or move the assignment"
   | wrongRegion x .wire proc =>
-      s!"'{signal x}' is declared wire but assigned in {proc}. A wire is assigned only by \
+      s!"'{x.source}' is declared wire but assigned in {proc}. A wire is assigned only by \
          `assign` or inside `always_comb`; declare it reg, or move the assignment"
   | regBoundToOutput inst port target =>
       s!"instance '{inst}' drives '{target}' from its output '{port}', but '{target}' is declared \
@@ -175,9 +190,16 @@ def render : CheckError → String
       s!"instance '{inst}' drives '{target}' from its output '{port}', but '{target}' is an \
          input port, which only this module's parent may drive"
   | multipleDrivers x first second =>
-      s!"'{signal x}' is driven by two processes, {first} and {second}. A signal is assigned \
+      s!"'{x.source}' is driven by two processes, {first} and {second}. A signal is assigned \
          in exactly one process: put repeated combinational assignments inside one \
          `always_comb` block"
+  | combinationalLoop path =>
+      s!"combinational loop: {" -> ".intercalate (path.map Signal.source)}. A wire's value \
+         cannot depend on itself within one tick; break the loop with a register"
+  | unassignedOnSomePath x proc =>
+      s!"'{x.source}' is assigned on some paths through {proc} and not others, which makes it a \
+         latch. Assign it a default before the branch"
+  | undriven x => s!"'{x.source}' is a wire that nothing drives"
   | indeterminate what =>
       s!"cannot infer a width for {what}; give it one with an ascription, as in (3 : 8)"
   | notStatic what => s!"this has to be fixed before the design runs, and it is not: {what}"
@@ -210,6 +232,15 @@ inductive EvalError where
   through its inputs: driving a register or a wire would set state no circuit could be put in from
   outside, and a test that does so tests a circuit that cannot be built. -/
   | notAnInput : Name → EvalError
+  /-- A wire that had a value earlier in a settle and a different value, or none, after a block
+  ran again. Strict operators over a flat lattice cannot do that, so this is a fault in the
+  evaluator rather than in a design; it is checked because the fixed point's correctness rests on
+  it. -/
+  | nonMonotone : Signal → EvalError
+  /-- Wires still ⊥ when a settle reaches its fixed point. `Module.check` refuses every design
+  that can reach this -- a loop, a latch, an undriven wire -- so it is reported only for a module
+  that was not checked, or built by hand. -/
+  | undefinedAfterSettle : List Signal → EvalError
   deriving Repr, DecidableEq
 
 namespace EvalError
@@ -225,6 +256,10 @@ def render : EvalError → String
   | notAnInput x =>
       s!"the testbench drives '{x}', which is not an input; a design is reached only through its \
          inputs"
+  | nonMonotone x => s!"'{x.source}' changed after it had a value in this tick"
+  | undefinedAfterSettle xs =>
+      s!"no value for {", ".intercalate (xs.map fun x => s!"'{x.source}'")} after the \
+         combinational logic settled"
 
 instance : ToString EvalError := ⟨render⟩
 
@@ -586,13 +621,28 @@ def Module.checkKinds (m : Module) : Except CheckError Unit :=
       | .reg, .combinational | .wire, .sequential => .error (.wrongRegion s k p.describe)
       | _, _ => .ok ()
 
+/-- Every wire has a value at the end of a settle: something drives it, its block assigns it on
+every path, and it does not depend on itself.
+
+The three are reported in that order because each later one also catches the earlier: a wire
+assigned on one path only depends on its own previous value on the other, which `combLoop?`
+would report as a loop through itself, and a latch is the clearer message. -/
+def Module.checkComb (m : Module) : Except CheckError Unit := do
+  let held := m.heldNames
+  if let some x := undriven? m.allArrays held m.wireSignals m.body then throw (.undriven x)
+  if let some (x, p) := latch? m.allArrays held m.body then
+    throw (.unassignedOnSomePath x p.describe)
+  if let some path := combLoop? m.allArrays held m.body then throw (.combinationalLoop path)
+
 /-- Check every process in a module against its declarations, every instance's bindings, that no
-signal has two driving processes, and that each is assigned in a process of its declared kind. -/
+signal has two driving processes, that each is assigned in a process of its declared kind, and
+that every wire is defined at the end of a settle. -/
 def Module.check (m : Module) : Except CheckError Unit := do
   let ctx ← m.ctx?
   m.insts.forM (InstInfo.check ctx)
   m.body.forM (Process.check ctx)
   m.checkDrivers
   m.checkKinds
+  m.checkComb
 
 end CircuitHdl

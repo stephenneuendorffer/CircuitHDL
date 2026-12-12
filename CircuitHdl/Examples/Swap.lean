@@ -12,12 +12,13 @@ The same two statements, clocked and unclocked: non-blocking versus blocking ass
 
 `swapSeq` and `swapComb` have identical bodies. The only difference is that one sits inside
 `always @(posedge clk)` and the other does not, and that difference alone decides whether the
-module swaps its registers or collapses them:
+module swaps anything:
 
 - In the clocked block both right-hand sides are read from the state as it stood at the edge, so
   `a` and `b` exchange values -- Verilog's non-blocking `<=`.
 - In the combinational block `a = b` lands first and the second statement reads the *new* `a`, so
-  both end up holding the old `b` -- Verilog's blocking `=`.
+  `b` is assigned `b` -- Verilog's blocking `=`. That is not a swap but a wire depending on itself
+  inside one block, and it has no value.
 
 Keeping the pair together is the point: either module alone would be consistent with the wrong
 semantics, and only the contrast pins it down.
@@ -25,14 +26,11 @@ semantics, and only the contrast pins it down.
 **Neither swap can be tested as a circuit**, which is why `chainSeq` and `chainComb` follow them.
 `swapSeq` has no input but its clock, so it powers up at zero and swaps zero with zero; a test has
 to write its registers directly, which no circuit can be made to do from outside. `swapComb` is
-worse: with no clock it is two wires driving each other, a combinational loop with no input, and
-every state where `a = b` is consistent. The answer the evaluator gives depends on the wires
-keeping a value across a settle and on `CircuitHdl.SettleOrder` falling back to source order on
-the cycle. The lowering gives a different answer: `a = b` reads `b` before anything in the IR
-defines it, takes the undriven-read fallback, and emits both outputs as a constant zero -- so no
-loop reaches the netlist, and the two semantics disagree whenever the wires do not start at zero.
-Both designs stay, as what they are: a swap that cannot be loaded, and the design for which
-`SettleOrder.unresolved` is non-empty.
+not a circuit at all: every wire is ⊥ when a settle starts, `b` waits on itself, and `Module.check`
+refuses it as the loop `b -> b`. It used to settle to whatever `b` held from the previous tick in
+the evaluator and lower to two constant zeros, so the two semantics disagreed whenever the wires
+did not start at zero. Both designs stay, as what they are: a swap that cannot be loaded, and the
+loop every example of the static rule starts from.
 
 The chain pair makes the same contrast with neither defect. The statements are again identical,
 `a = x; b = a;`, and the only input is `x`, so every simulator can drive both and observe the
@@ -66,7 +64,9 @@ module! swapSeq #[] (clk : 1) -> (a : 1, b : 1) {
   }
 }
 
-/-- The same two statements with no clock, where they do *not* swap.
+/-- The same two statements with no clock, where they do *not* swap: `b = a` reads the `a`
+written one line earlier, so `b` is assigned `b`. `Module.check` refuses the design as a
+combinational loop.
 
 Verilog equivalent:
 
@@ -130,10 +130,11 @@ endmodule
 ```
 
 **Here order is where this language and Verilog part company.** Verilog runs a block's blocking
-assignments in the order written, so `b = a; a = x;` reads `a` before the block writes it and
-leaves `b` holding a stale value -- a latch in simulation, and a simulation/synthesis mismatch any
-lint flags. `CircuitHdl.SettleOrder` sorts a block's statements by what they read, and `a` has one
-driver, so the reversed block runs `a = x` first and `b` follows `x` either way. Pinned in
+assignments once, in the order written, so `b = a; a = x;` reads `a` before the block writes it
+and leaves `b` holding a stale value -- a latch in simulation, and a simulation/synthesis mismatch
+any lint flags. Here a read before the block writes the signal sees the block's own value from the
+previous pass of the settle: the reversed block takes a second pass, `b` follows `x` either way,
+and nothing is ⊥ at the end because `a` depends only on `x`. Pinned in
 `CircuitHdlTest/Semantics.lean`. -/
 module! chainComb #[] (x : 1) -> (a : 1, b : 1) {
   always_comb {

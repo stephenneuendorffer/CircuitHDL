@@ -69,7 +69,7 @@ is zero out of `initState`; under a dependency order it sees `x + 1`.
 
 private def reversed : Module :=
   Module.ofItems `reversed [(`x, 4)] [(`b, 4)]
-    [ Item.reg `a 4,
+    [ Item.wire `a 4,
       Item.stmt (.assign `b (.bin .add 4 (.var `a) (.lit 4 1))),
       Item.stmt (.assign `a (.bin .add 4 (.var `x) (.lit 4 1))) ]
 
@@ -81,6 +81,20 @@ private def settledAt (m : Module) (ins : State) (probe : Name) : Option Nat :=
   match m.settle (m.initState.apply ins) with
   | .ok σ => σ.valueOf? probe
   | .error _ => none
+
+/-- The same probe through the compiled evaluator, which is one pass in `settleOrder` and so
+reads whatever the order gives it. `Module.settle` does not use the order at all. -/
+private def planAt (m : Module) (ins : State) (probe : Name) : Option Nat :=
+  let s := m.fastSim
+  (s.query (s.settle s.init ins)).valueOf? probe
+
+/-- What `Module.check` says, as text. -/
+private def checkMsg (m : Module) : String :=
+  match m.check with | .ok () => "ok" | .error e => e.render
+
+/-- What a settle says when it fails, as text. -/
+private def settleMsg (m : Module) (ins : State) : String :=
+  match m.settle (m.initState.apply ins) with | .ok _ => "ok" | .error e => e.render
 
 -- x = 5 gives a = 6 and b = 7, in one pass, despite `b` being written first.
 #guard settledAt reversed [(`x, w4 5)] `a = some 6
@@ -100,7 +114,7 @@ ready statement for exactly this reason.
 
 private def forward : Module :=
   Module.ofItems `forward [(`x, 4)] [(`b, 4)]
-    [ Item.reg `a 4,
+    [ Item.wire `a 4,
       Item.stmt (.assign `a (.bin .add 4 (.var `x) (.lit 4 1))),
       Item.stmt (.assign `b (.bin .add 4 (.var `a) (.lit 4 1))) ]
 
@@ -112,19 +126,32 @@ private def forward : Module :=
 #guard (shiftFifo 4 8).settleOrder.unresolved = []
 #guard (pipeFifo4 8).settleOrder.unresolved = []
 
-/-! ### A signal that reads itself is not a loop
+/-! ### A signal that reads itself before writing it is a loop
 
-`a = a | x` reads the value from before the pass, the way a blocking assignment in a settled
-netlist does. Counting that as a dependency would make every accumulator unschedulable, so
-`SettleOrder.of` excludes a statement's own writes from what it waits on.
+`a = a | x` with nothing before it reads `a` before anything has given `a` a value in this tick.
+Every wire is ⊥ when a settle starts and the `|` is strict, so `a` stays ⊥ however many passes
+run. The sort makes the statement wait for itself, so `unresolved` names `a`; the settle reports
+`a` undefined; and `Module.check` refuses the design before either is reached.
+
+This used to read the value from before the pass, which is a register written without a clock.
+An accumulator is not this case: `accum` below writes `s = 0` first, and a read that an earlier
+write in its own block covers sees that write.
 -/
 
 private def selfRead : Module :=
   Module.ofItems `selfRead [(`x, 4)] [(`a, 4)]
     [ Item.stmt (.assign `a (.bin .or 4 (.var `a) (.var `x))) ]
 
-#guard selfRead.settleOrder.unresolved = []
-#guard settledAt selfRead [(`x, w4 5)] `a = some 5
+#guard selfRead.settleOrder.unresolved = [.sig `a]
+#guard settledAt selfRead [(`x, w4 5)] `a = none
+
+/-- info: "no value for 'a' after the combinational logic settled" -/
+#guard_msgs in #eval settleMsg selfRead [(`x, w4 5)]
+
+/--
+info: "combinational loop: a -> a. A wire's value cannot depend on itself within one tick; break the loop with a register"
+-/
+#guard_msgs in #eval checkMsg selfRead
 
 /-! ### The negative control: a real loop is reported
 
@@ -136,21 +163,29 @@ only spread over sixteen instances and 672 signals instead of two.
 
 private def loopy : Module :=
   Module.ofItems `loopy [] [(`p, 1)]
-    [ Item.reg `q 1,
+    [ Item.wire `q 1,
       Item.stmt (.assign `p (.var `q)),
       Item.stmt (.assign `q (.var `p)) ]
 
 #guard loopy.settleOrder.unresolved.length = 2
 #guard loopy.settleOrder.unresolved.contains (.sig `p)
 #guard loopy.settleOrder.unresolved.contains (.sig `q)
--- Nothing is dropped: a design with a loop still settles, to whatever the stale reads give, which
--- is what it did before this file existed.
+-- Nothing is dropped from the order: the stuck statements follow it in source order. The settle
+-- does not use the order, and leaves both signals ⊥; `Module.check` names the loop.
 #guard loopy.settleOrder.steps.length = 2
+
+/-- info: "no value for 'p', 'q' after the combinational logic settled" -/
+#guard_msgs in #eval settleMsg loopy []
+
+/--
+info: "combinational loop: p -> q -> p. A wire's value cannot depend on itself within one tick; break the loop with a register"
+-/
+#guard_msgs in #eval checkMsg loopy
 
 -- A loop through three statements is found too, so the check is not special-cased to a pair.
 private def loopy3 : Module :=
   Module.ofItems `loopy3 [] [(`p, 1)]
-    [ Item.reg `q 1, Item.reg `r 1,
+    [ Item.wire `q 1, Item.wire `r 1,
       Item.stmt (.assign `p (.var `r)),
       Item.stmt (.assign `q (.var `p)),
       Item.stmt (.assign `r (.var `q)) ]
@@ -161,7 +196,7 @@ private def loopy3 : Module :=
 -- cycle and is scheduled first, so `unresolved` is about the loop and not about the module.
 private def loopyPlus : Module :=
   Module.ofItems `loopyPlus [(`x, 1)] [(`p, 1)]
-    [ Item.reg `q 1, Item.reg `s 1,
+    [ Item.wire `q 1, Item.wire `s 1,
       Item.stmt (.assign `p (.var `q)),
       Item.stmt (.assign `q (.var `p)),
       Item.stmt (.assign `s (.var `x)) ]
@@ -190,7 +225,7 @@ silently read stale values, while the loop detector stops seeing the loops it is
 order -- `a[0]` then `a[1]` -- and finding it is the whole point. -/
 private def crossed : Module :=
   Module.ofItems `crossed [(`x, 8)] [(`o, 8)]
-    [ Item.array `a [2] 8,
+    [ Item.wireArray `a [2] 8,
       Item.stmt (.assign `o (.elem `a 8 [2] [1])),
       Item.stmt (.setElem `a 8 [2] [1] (.elem `a 8 [2] [0])),
       Item.stmt (.setElem `a 8 [2] [0] (.var `x)) ]
@@ -202,14 +237,19 @@ private def crossed : Module :=
 #guard (crossed.settle (crossed.initState.apply [(`x, w8 42)])).toOption.bind
   (State.memOf? · `a) = some [42, 42]
 
-/-- A dynamic write touches every element, so a static read of one of them waits for it. -/
+/-- A dynamic write touches every element, so a static read of one of them waits for it. The
+block gives every element a default first: a dynamic write alone defines one element and leaves
+the other ⊥. -/
 private def dynOrder : Module :=
   Module.ofItems `dynOrder [(`x, 8), (`i, 2)] [(`o, 8)]
-    [ Item.array `a [2] 8,
+    [ Item.wireArray `a [2] 8,
       Item.stmt (.assign `o (.elem `a 8 [2] [1])),
-      Item.stmt (.setDyn `a 8 [2] [.var `i] (.var `x)) ]
+      Item.comb [.setElem `a 8 [2] [0] (.lit 8 0), .setElem `a 8 [2] [1] (.lit 8 0),
+        .setDyn `a 8 [2] [.var `i] (.var `x)] ]
 
-#guard dynOrder.settleOrder.steps.map Stmt.targets = [[.elem `a []], [.sig `o]]
+#guard dynOrder.check.isOk
+#guard dynOrder.settleOrder.steps.map Stmt.targets
+  = [[.elem `a [0]], [.elem `a [1]], [.elem `a []], [.sig `o]]
 #guard (dynOrder.settle (dynOrder.initState.apply [(`x, w8 42), (`i, w2 1)])).toOption.bind
   (State.valueOf? · `o) = some 42
 
@@ -229,7 +269,7 @@ The three elements take *different* values on purpose: with the bug the output s
 in it, so a test whose elements agreed would have passed. -/
 private def multiRead : Module :=
   Module.ofItems `multiRead [(`x, 8)] [(`o, 8)]
-    [ Item.array `a [3] 8,
+    [ Item.wireArray `a [3] 8,
       Item.stmt (.assign `o
         (.bin .add 8 (.elem `a 8 [3] [0]) (.bin .add 8 (.elem `a 8 [3] [1]) (.elem `a 8 [3] [2])))),
       Item.stmt (.setElem `a 8 [3] [0] (.var `x)),
@@ -246,12 +286,17 @@ private def multiRead : Module :=
 reported as the two elements rather than as the array. -/
 private def arrLoop : Module :=
   Module.ofItems `arrLoop [] [(`o, 1)]
-    [ Item.array `a [2] 1,
+    [ Item.wireArray `a [2] 1,
       Item.stmt (.setElem `a 1 [2] [0] (.elem `a 1 [2] [1])),
       Item.stmt (.setElem `a 1 [2] [1] (.elem `a 1 [2] [0])),
       Item.stmt (.assign `o (.elem `a 1 [2] [0])) ]
 
 #guard arrLoop.settleOrder.unresolved = [.elem `a [1], .elem `a [0]]
+
+/--
+info: "combinational loop: a[0] -> a[1] -> a[0]. A wire's value cannot depend on itself within one tick; break the loop with a register"
+-/
+#guard_msgs in #eval checkMsg arrLoop
 
 /-! ### The mesh, which is the case the file was written for
 
@@ -270,6 +315,10 @@ guards, and it is not visible from any end-to-end test: the old switch delivered
 
 -- Not vacuous: the mesh really does have logic to order, and a good deal of it.
 --
+-- 2064 is 1920 and the 144 tie-offs of the interior stubs, three for each of the 48 directions
+-- that lead to a neighbour: nothing reads those stubs, but a wire nothing drives is undefined
+-- after a settle and `Module.check` refuses it.
+--
 -- 1920 and not the 1600 it was while an array port was `n` scalars. Binding a scalar port is a
 -- *renaming*, which costs no statement; an array port cannot be renamed through -- `Expr.rename`
 -- maps an array by name, and a switch's five inputs come from five scattered slots -- so each of
@@ -286,7 +335,7 @@ guards, and it is not visible from any end-to-end test: the old switch delivered
 -- -- and costs one statement per binding. Nothing else in the suite can see that: measured, by
 -- making `bindTarget` match a single index again after `mx` became two-dimensional, which
 -- reddens these two lines and leaves the mesh delivery report entirely green.
-#guard (mesh 4 13).settleOrder.steps.length = 1920
+#guard (mesh 4 13).settleOrder.steps.length = 2064
 #guard (meshSwitch 2 13).settleOrder.steps.length = 85
 
 /-! ### A signal driven more than once
@@ -373,30 +422,37 @@ module! lateWrite #[] (i : 8) -> (y : 8) {
   = [[.sig `t], [.sig `s], [.sig `s], [.sig `y]]
 #guard settledAt lateWrite [(`i, w8 5)] `y = some 1
 
-/-! A reader *between* two writes is the one case left diverging from blocking assignment: it
-waits for every driver, so it sees the last write rather than the one before it. That is the
-behaviour this file had before the write-after-write edges and it is unchanged by them -- changing
-it would need the reader's position to matter, and position must *not* matter for a singly-driven
-signal, which is the whole reason `reversed` above settles in one pass. Pinned so the divergence
-cannot move quietly.
+/-! **A reader between two writes sees the one before it**, which is blocking assignment. The
+reader's block decides which kind of read it is: an earlier write in the same block that covers
+the read binds it to that write, and every later write in the block then waits for it, so `y` is
+1. A reader with no such write -- in another block, or before the first write -- sees the final
+value, which is why position does not matter for `reversed` above.
 
-The single-driver rule confines it to the inside of one `always_comb` block, which is also what
-makes it fixable: a reader in the block should see its position's value and a reader outside the
-final one, and the process boundary now says which kind a reader is. The sort does not use that
-yet.
+The order matters to the compiled evaluator and the lowering, which each make one pass in it;
+`Module.settle` runs the block itself and is indifferent. This used to come out 9 on all three,
+the reader waiting for every driver. Two mutations of the sort, each measured: making the reader
+wait for every driver again, and keeping the binding while deleting the write-after-read edges.
+Each moves the order and takes `planAt` to 9. The second is visible only because the read also
+waits for `t`, which sits after the block and so leaves `s = i` free to run first; without `t`
+the lowest-numbered tie-break puts the read before `s = i` by luck.
 -/
 
-module! between #[] (i : 8) -> (y : 8) {
+module! between #[] (i : 8, j : 8) -> (y : 8) {
   wire s : 8;
+  wire t : 8;
   always_comb {
     s = 1;
-    y = s;
+    y = s + t;
     s = i;
   }
+  assign t = j;
 }
 
 #guard between.check.isOk
 #guard between.settleOrder.unresolved = []
-#guard settledAt between [(`i, w8 9)] `y = some 9
+#guard between.settleOrder.steps.map Stmt.targets
+  = [[.sig `s], [.sig `t], [.sig `y], [.sig `s]]
+#guard settledAt between [(`i, w8 9), (`j, w8 0)] `y = some 1
+#guard planAt between [(`i, w8 9), (`j, w8 0)] `y = some 1
 
 end CircuitHdl
