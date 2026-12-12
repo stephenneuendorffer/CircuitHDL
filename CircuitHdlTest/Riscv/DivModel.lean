@@ -117,6 +117,17 @@ def divEdge : List Stmt :=
 -- reduce `Stmt.execBlockingList` over `divSteps` rather than through `Module.settle` -- which
 -- is stuck in the kernel on the `Std.HashMap` in `SettleOrder.of`.
 #guard toString (repr riscvDiv.settleOrder.steps) = toString (repr divSteps)
+
+-- The list is what a theorem reduces; `Module.settle` is what the design *means* -- every wire ⊥
+-- when a settle starts, the blocks run to a fixed point. `Module.settlesAs` checks the two agree
+-- under arbitrary inputs, from two seeds of the wires so that a statement missing from the list
+-- is visible whatever it computes, and `Module.check` is what makes one pass in dependency order
+-- reach the fixed point in general. Without this the theorems would be about a list and not about
+-- the design.
+#guard
+  let σ := riscvDiv.initState.apply [(`req, .sig (Value.ofNat 1 1)), (`sgn, .sig (Value.ofNat 1 1)),
+    (`a, .sig (Value.ofNat 64 1000)), (`b, .sig (Value.ofNat 64 7))]
+  riscvDiv.settlesAs σ divSteps
 #guard divSteps.length = 13
 #guard divEdge.length = 11
 

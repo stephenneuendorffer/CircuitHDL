@@ -127,10 +127,27 @@ module! planWrap #[] (a : 8, b : 8) -> (d : 8, s : 8, t : 8, u : 1, e : 1, f : 1
 }
 
 /-- A dynamic array write in a *combinational* block, which no design in `Examples` has: the
-lowering refuses one, because holding the elements it does not write is a latch. The evaluator
-raises no such objection, so the blocking half of `Stmt.setDyn` is reachable here and by nothing
-else -- a mutation run found it green. -/
+lowering refuses one, since the decoder it would build reads every element to hold the ones it
+does not write. The evaluator raises no such objection, so the blocking half of `Stmt.setDyn` is
+reachable here and by nothing else -- a mutation run found it green.
+
+Every element gets a default first. A dynamic write alone defines one element per tick and
+leaves the rest ⊥, which is a latch; `planDynLatch` below is that shape, and both evaluators
+refuse it. -/
 module! planDynComb #[] (i : 2, d : 8) -> (o : 8) {
+  wire r[4] : 8;
+  always_comb {
+    for k < 4 {
+      r[k] = 0;
+    }
+    r[i] = d;
+  }
+  assign o = r[i];
+}
+
+/-- `planDynComb` without the defaults, as it was written before a wire had to be defined at the
+end of every settle. -/
+module! planDynLatch #[] (i : 2, d : 8) -> (o : 8) {
   wire r[4] : 8;
   assign r[i] = d;
   assign o = r[i];
@@ -189,7 +206,14 @@ private def illFormed : List (String × Module) :=
     ("clock that is not one bit",
      { name := `bad, inputs := [(`c, 8)], outputs := [(`y, 1)], regs := [(`y, 1)],
        body := [{ kind := .sequential, sensitivity := [.posedge `c],
-                  body := [.assign `y (.lit 1 1)] }] }) ]
+                  body := [.assign `y (.lit 1 1)] }] }),
+    -- `b = a` reads the `a` written just before it, so `b` is assigned `b`.
+    ("combinational loop", swapComb),
+    ("latch", planDynLatch),
+    ("undriven wire",
+     { name := `bad, inputs := [], outputs := [(`y, 1)], regs := [(`w, 1)],
+       kinds := [(`w, .wire), (`y, .wire)],
+       body := [{ kind := .combinational, sensitivity := [], body := [.assign `y (.var `w)] }] }) ]
 
 /-! ### Agreement
 
@@ -253,12 +277,12 @@ private def report : String :=
     ++ illFormed.map (fun (nm, m) => agreesOnWellFormedness s!"ill {nm}" m)
     ++
     [ agrees "counter   " counter `clk (List.replicate 5 [(`rst, sig 1 0)]),
-      -- Non-blocking against blocking. The swaps have no input to load them through, so they
-      -- run from power-up and compare zeros; they used to drive `a` and `b` directly, which every
+      -- Non-blocking against blocking. `swapSeq` has no input to load it through, so it runs
+      -- from power-up and compares zeros; it used to drive `a` and `b` directly, which every
       -- `Sim` now refuses -- and a refusal on both sides would have read as agreement. The chain
-      -- pair is the contrast driven through a real input.
+      -- pair is the contrast driven through a real input. `swapComb` is a combinational loop and
+      -- sits with the ill-formed modules above.
       agrees "swapSeq   " swapSeq `clk [[], []],
-      agrees "swapComb  " swapComb `clk [[], []],
       agrees "chainSeq  " chainSeq `clk ([1, 0, 1, 1].map fun v => [(`x, sig 1 v)]),
       agrees "chainComb " chainComb `clk ([1, 0, 1, 1].map fun v => [(`x, sig 1 v)]),
       agrees "alu       " alu `clk
@@ -317,9 +341,11 @@ ill static element out of range: ok
 ill rank mismatch: ok
 ill memory indexed as an array: ok
 ill clock that is not one bit: ok
+ill combinational loop: ok
+ill latch: ok
+ill undriven wire: ok
 counter   : ok
 swapSeq   : ok
-swapComb  : ok
 chainSeq  : ok
 chainComb : ok
 alu       : ok

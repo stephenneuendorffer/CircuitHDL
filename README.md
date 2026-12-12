@@ -36,8 +36,10 @@ The language itself, under `CircuitHdl/`:
 | `Core.lean` | The typed AST (`Expr`, `Stmt`, `Event`, `Process`, `Module`) and module assembly (`Item`, `Module.ofItems`). |
 | `Width.lean` | The width rules as ordinary Lean over the AST (`Expr.width?`, `Module.check`). |
 | `Clocks.lean` | Clock-domain analysis (`Module.clockDomains`, `Module.singleClocked`). |
+| `SettleOrder.lean` | A dependency order over the combinational statements, which the compiled evaluator and the lowering each walk once (`Module.settleOrder`). |
+| `CombGraph.lean` | What each combinational block's outputs depend on, and the rules `Module.check` derives from it: no loop, no latch, no undriven wire. |
 | `Syntax.lean` | The `module!` surface syntax, its lowering into the AST, and width inference. |
-| `Semantics.lean` | Evaluation over core `BitVec` (`Expr.eval`, `Module.step`, `Module.run`). The specification. |
+| `Semantics.lean` | Evaluation over core `BitVec` (`Expr.eval`, `Module.settle`, `Module.step`, `Module.run`). The specification: a settle is a least fixed point over the combinational blocks. |
 | `Plan.lean` | The same semantics compiled: names resolved to slots, widths to masks, the state one flat `Array`. `Module.fastSim` is 3x on a FIFO and 60x on a 4x4 mesh. |
 | `Semantics.lean` (`Sim`, `Query`) | What a testbench drives and how it reads a result. A simulator carries its **own** state representation and hands out a `Query`; failure lives in the state and is read through `error`. |
 | `Transactions.lean` | Driving AXI-Stream ports at transaction level (`Module.transfer`). |
@@ -80,6 +82,7 @@ since they are assertions rather than designs:
 | `CircuitHdlTest/Syntax.lean` | Expression lowering and precedence, plus round-trips asserting the example designs lower to the hand-written reference structures (`and2Example`, `counterExample`) kept here. |
 | `CircuitHdlTest/Semantics.lean` | Executable tests: the counter counts, the and2 truth table, non-blocking assignment. |
 | `CircuitHdlTest/Plan.lean` | The compiled evaluator against the specification one: that `compile` accepts exactly what `check` accepts, that the two agree on every example, and that the flat layout is what it says. |
+| `CircuitHdlTest/CombGraph.lean` | Blocks reading each other's outputs: a handshake within a module and across two instances, and a ring whose pass count is pinned, each agreeing across the evaluator, the compiled plan and the netlist; then a loop, a loop through a condition, a latch and an undriven wire, each refused. |
 | `CircuitHdlTest/Clocks.lean` | Clock-domain analysis on small modules: what it accepts, rejects, and where the boundary sits. |
 | `CircuitHdlTest/Fifo/Async.lean` | The FIFO simulated at three clock ratios and with intermittent handshakes, gray-code and synchronizer unit tests, and its refinement of the abstract models — including `bv_decide` proofs that the gray-coded full and empty flags fire at exactly the right occupancy. |
 | `CircuitHdlTest/Fifo/Shift.lean` | The shift-register FIFO: that it carries the same traffic, and that it refines the same models by entirely different means. |
@@ -250,9 +253,7 @@ evaluates to.
 This is where the `ProcKind` split in the AST stops being cosmetic:
 
 - A **combinational** process uses blocking semantics: each assignment is immediately visible to
-  the statements that read it. The statements run in **dependency order** rather than as
-  written -- `CircuitHdl.SettleOrder` sorts them by what they read -- so a statement reading a
-  signal waits for the one driving it wherever the two sit in the block.
+  the statements after it in the block.
 - A **sequential** process uses Verilog's non-blocking semantics. Every right-hand side — and every
   `if` condition — is evaluated against the state as it was at the clock edge, and all updates land
   together at the end.
@@ -261,15 +262,16 @@ So the same two statements mean different things in the two kinds of block:
 
 ```lean
 always @(posedge clk) { a = b; b = a; }   -- swaps a and b
-always_comb           { a = b; b = a; }   -- both end up holding b's old value
+always_comb           { a = b; b = a; }   -- b is assigned b: refused as a loop
 ```
 
-The pair is `Examples/Swap.lean`, and both halves are run in `CircuitHdlTest/Semantics.lean`; the
-contrast is what pins the semantics down.
+The pair is `Examples/Swap.lean`, and both halves are run in `CircuitHdlTest/Semantics.lean`. The
+combinational half is not a swap at all: `b = a` reads the `a` written one line earlier, so `b`
+depends on itself.
 
 Neither swap can be tested as a circuit, though. `swapSeq` has no input but its clock, so nothing
-can load it; `swapComb` is two wires driving each other, a loop with no input whose answer depends
-on what the wires held. `chainSeq` and `chainComb` make the contrast through an input:
+can load it, and `swapComb` is refused. `chainSeq` and `chainComb` make the contrast through an
+input:
 
 ```lean
 always @(posedge clk) { a = x; b = a; }   -- b takes the old a: a two-stage shift register
@@ -281,13 +283,41 @@ always_comb           { a = x; b = a; }   -- b reads the new a: both follow x at
 | block | `b = a; a = x;` |
 |---|---|
 | `always` | unchanged -- every right-hand side reads the state at the edge |
-| `always_comb` | unchanged -- the sort runs `a = x` first, since `a` has one driver |
-| `always_comb`, run as written | `b` lags `x` by a tick -- what Verilog's blocking assignment gives |
+| `always_comb` | unchanged -- `b` reads the block's own `a` from the previous pass of the settle |
+| `always_comb`, run once as written | `b` lags `x` by a tick -- what Verilog's blocking assignment gives |
 
-The last row is where this language and Verilog differ: Verilog runs blocking assignments in
-textual order, so a read before the write sees a stale value. Around a genuine loop the sort has
-nothing to go on and falls back to source order, so reversing `swapComb`'s statements does change
-its answer: both wires end up holding `a`'s old value instead of `b`'s.
+The last row is where this language and Verilog differ, and the next section says why.
+
+### Settling: a fixed point over the combinational blocks
+
+At the start of every settle each **wire** is ⊥ -- registers, inputs and memories keep their
+values. The combinational blocks then run, each as a unit with blocking assignment inside,
+repeatedly until nothing changes. The lattice is flat, ⊥ below every value, and every operator is
+**strict**: a statement reading a ⊥ leaves its targets ⊥, and an `if` on a ⊥ condition leaves
+everything either arm assigns ⊥. So a value computed in a settle never changes, and **a wire still
+⊥ at the fixed point is an error**.
+
+A block reading a signal before it writes it sees the value the block produced on the previous
+pass, which is how `b = a; a = x;` settles: `b` is ⊥ on the first pass and follows `x` on the
+second. Two blocks may read each other's outputs -- a handshake drives `valid` one way and `ready`
+the other -- and settle in as many passes as the dependency chain between them is long. What
+cannot settle is a wire depending on itself.
+
+The order the blocks run in is an optimisation: they are grouped into the strongly connected
+components of "B reads what A writes" and visited in topological order, so only a component that
+is a cycle iterates. No example design has one.
+
+`Module.check` refuses the three ways a wire can be left ⊥, from each block's dependencies:
+
+- a **combinational loop** -- a wire whose value depends, within one tick, on itself, reported as
+  the path around it (`combinational loop: p -> q -> p`);
+- a **latch** -- a wire its block assigns on some paths and not others;
+- an **undriven wire**.
+
+With those refused, a single pass in dependency order reaches the fixed point, and that is what the
+compiled evaluator and the lowering do: each walks `Module.settleOrder` once, with no ⊥.
+`CircuitHdlTest/CombGraph.lean` runs the between-block cases on all three and checks they
+agree.
 
 ### Running a module
 

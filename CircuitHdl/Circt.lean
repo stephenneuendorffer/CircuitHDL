@@ -704,6 +704,11 @@ def Module.toVeir (m : Module) :
   match m.check with
   | .error e => throw (.check e)
   | .ok () => pure ()
+  -- The lowering emits each combinational statement once, in this order, so it is one pass and
+  -- needs an order to exist. `Module.check` has refused every loop already; this is the backstop
+  -- should the sort and the check ever disagree about what a loop is.
+  let order := m.settleOrder
+  if !order.unresolved.isEmpty then throw (.check (.combinationalLoop order.unresolved))
   let env ← match m.declEnv with
     | .ok env => pure env
     | .error e => throw (.check e)
@@ -823,7 +828,7 @@ def Module.toVeir (m : Module) :
     -- through `lookupVal` to a constant zero, which is a *disconnected wire* in the result: the
     -- mesh's backward `ready` path lowered to a hard-wired 0 and no end-to-end flit was ever
     -- acknowledged.
-    σ := ← lowerStmtList σ m.settleOrder.steps
+    σ := ← lowerStmtList σ order.steps
 
     -- The clock edge: each sequential process against the settled scope.
     let mut next : Scope := []

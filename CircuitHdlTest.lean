@@ -11,6 +11,7 @@ import CircuitHdlTest.Semantics
 import CircuitHdlTest.Plan
 import CircuitHdlTest.Clocks
 import CircuitHdlTest.SettleOrder
+import CircuitHdlTest.CombGraph
 import CircuitHdlTest.Fifo.AsyncDesigns
 import CircuitHdlTest.Fifo.Async
 import CircuitHdlTest.Fifo.AsyncRefinement

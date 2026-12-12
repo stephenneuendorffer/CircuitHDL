@@ -920,10 +920,12 @@ info: "instance 'u' drives 'm.ready' from its output 'i.ready[0]', but 'm.ready'
 })
 
 -- The same binding in range is accepted, so the pin above is about the index and not about the
--- form of the binding.
+-- form of the binding. The other inputs are tied off because an input left unbound is a wire
+-- nothing drives, which `Module.check` refuses on its own account.
 #guard (Module.check (module! okElem (v : 1) -> (q : 1) {
   assign q = 0;
-  (xbar 2 8) u (.i[1].valid(v));
+  (xbar 2 8) u (.i[1].valid(v), .i[0].valid((0 : 1)), .i[0].data((0 : 8)),
+    .i[1].data((0 : 8)), .o[0].ready((1 : 1)), .o[1].ready((1 : 1)));
 })).isOk
 
 /-! Being one array rather than `n` names, an array port is indexed by a **value**. `i[sel].valid`

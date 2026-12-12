@@ -36,16 +36,11 @@ private def emit (m : Module) : IO String := do
   | .ok s => return s
   | .error e => return "ERROR: " ++ toString e
 
--- A single gate: no clock, no registers, and the loose `assign` collapses into one operation.
+-- `swapComb` is refused before anything is built. Under blocking assignment `b = a` reads the `a`
+-- written one line earlier, so `b` is assigned `b` and depends on itself. The lowering used to
+-- read `b` before anything defined it and emit two constant zeros; `Module.check` runs first now.
 /--
-info: "builtin.module"() ({
-  ^2():
-    "hw.module"() <{"module_type" = !hw.modty<input clk : i1, output a : i1, output b : i1>, "parameters" = [], "per_port_attrs" = [], "sym_name" = "swapComb"}> ({
-      ^4(%arg4_0 : i1):
-        %6 = "hw.constant"() <{"value" = false}> : () -> i1
-        "hw.output"(%6, %6) : (i1, i1) -> ()
-    }) : () -> ()
-}) : () -> ()
+info: ERROR: combinational loop: b -> b. A wire's value cannot depend on itself within one tick; break the loop with a register
 -/
 #guard_msgs in #eval do IO.println (← emit swapComb)
 
@@ -105,7 +100,7 @@ private def verifies (m : Module) : Bool :=
 #guard verifies alu
 #guard verifies shifter
 #guard verifies swapSeq
-#guard verifies swapComb
+#guard !verifies swapComb
 #guard verifies chainSeq
 #guard verifies chainComb
 
@@ -115,12 +110,9 @@ private def verifies (m : Module) : Bool :=
 sequence through `Veir.Netlist`, where the two kinds of block are a `seq.firreg` against a wire.
 A design without a clock settles each tick rather than stepping.
 
-The swaps are here for what the netlist does with them. Neither can be loaded through an input,
-and every simulator refuses a testbench driving `a` -- the last line checks the netlist's own
-refusal. `swapComb` is a combinational loop, and **the netlist never sees it**: the lowering reads
-`b` before anything defines it, falls back to a constant zero, and emits two constant outputs (the
-printed IR above). The evaluator instead settles to whatever `b` held, so the two agree here only
-because both start from zero.
+`swapSeq` is here for what the netlist does with it: it cannot be loaded through an input, so it
+holds its power-up zeros, and every simulator refuses a testbench driving `a` -- the last line
+checks the netlist's own refusal. `swapComb` does not lower at all, being a combinational loop.
 -/
 
 private def netRun (m : Module) (clocked : Bool) (ins : List State) : String :=
@@ -138,7 +130,6 @@ private def netRun (m : Module) (clocked : Bool) (ins : List State) : String :=
 info: chainSeq   ((some 1), (some 0)), ((some 0), (some 1)), ((some 1), (some 0)), ((some 1), (some 1))
 chainComb  ((some 1), (some 1)), ((some 0), (some 0)), ((some 1), (some 1)), ((some 1), (some 1))
 swapSeq    ((some 0), (some 0))
-swapComb   ((some 0), (some 0))
 drive a    error: the testbench drives 'a', which is not an input; a design is reached only through its inputs
 -/
 #guard_msgs in #eval do
@@ -146,7 +137,6 @@ drive a    error: the testbench drives 'a', which is not an input; a design is r
   IO.println s!"chainSeq   {netRun chainSeq true xs}"
   IO.println s!"chainComb  {netRun chainComb false xs}"
   IO.println s!"swapSeq    {netRun swapSeq true [[]]}"
-  IO.println s!"swapComb   {netRun swapComb false [[]]}"
   IO.println s!"drive a    {netRun chainSeq true [[(`a, Cell.sig (Value.ofNat 1 1))]]}"
 
 -- The FIFO is the design that exercises everything at once: two clock domains, a memory read

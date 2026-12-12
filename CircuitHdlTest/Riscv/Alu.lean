@@ -106,6 +106,17 @@ def aluSteps : List Stmt := (riscvAlu.body.map Process.body).flatten
 -- The guard is the one that names the cause.
 #guard toString (repr riscvAlu.settleOrder.steps) = toString (repr aluSteps)
 
+-- The list is what a theorem reduces; `Module.settle` is what the design *means* -- every wire ⊥
+-- when a settle starts, the blocks run to a fixed point. `Module.settlesAs` checks the two agree
+-- under arbitrary inputs, from two seeds of the wires so that a statement missing from the list
+-- is visible whatever it computes, and `Module.check` is what makes one pass in dependency order
+-- reach the fixed point in general. Without this the theorems would be about a list and not about
+-- the design.
+#guard
+  let σ := riscvAlu.initState.apply [(`op, .sig (Value.ofNat 4 0xD)),
+    (`a, .sig (Value.ofNat 64 0x8000000000001234)), (`b, .sig (Value.ofNat 64 7))]
+  riscvAlu.settlesAs σ aluSteps
+
 /-! ### The function the design computes
 
 Written in the same stages the design is written in, which is what keeps every term below linear

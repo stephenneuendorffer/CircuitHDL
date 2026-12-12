@@ -40,8 +40,9 @@ then the same expression and only the index differs.
 
 What the stubs still need is a tie-off, and that is the one place the static `if` is used: an edge
 stub offers nothing (`lvalid = 0`), and the *real* link out of an edge has its `ready` held high,
-since no neighbour is there to drive it. Without that, an undriven wire reads zero and the switch
-would wait forever on a port it never uses.
+since no neighbour is there to drive it. An undriven wire is undefined after a settle, which
+`Module.check` refuses, so the stubs of *interior* directions -- one per `(x, y, d)` whose input
+reads a neighbour instead -- are tied off too, although nothing reads them.
 
 Nothing is ever *sent* that way. `xyRoute` only names a direction when the destination is strictly
 beyond the current node in it, so an in-bounds destination never routes off the edge -- which is a
@@ -159,7 +160,13 @@ module! mesh #[(n fw : Nat) (_h : validMesh n fw = true := by decide)]
           assign lvalid[stubIdx(n, x, y, d)] = 0;
           assign ldata[stubIdx(n, x, y, d)] = 0;
           assign lready[lnkIdx(n, x, y, d)] = 1;
-        } else { }
+        } else {
+          -- An interior direction reads its neighbour, so its stub is read by nothing. It is
+          -- tied off all the same, because a wire nothing drives is undefined after a settle.
+          assign lvalid[stubIdx(n, x, y, d)] = 0;
+          assign ldata[stubIdx(n, x, y, d)] = 0;
+          assign lready[stubIdx(n, x, y, d)] = 0;
+        }
       }
 
       (meshSwitch cw fw) sw[nodeIdx(n, x, y)] (

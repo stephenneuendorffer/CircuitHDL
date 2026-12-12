@@ -10,12 +10,17 @@ import CircuitHdl.Clocks
 /-!
 Dependency order for combinational logic.
 
-`Module.settle` makes a **single ordered pass** over the combinational statements, and the lowering
-in `CircuitHdl.Circt` walks them once in the same order. Both are therefore only correct if a
-statement comes after everything that drives its inputs. Until the mesh, every design in this
-package satisfied that by construction -- `Item.processes` keeps source order, and a human writing
-a datapath writes it front to back -- so the assumption was recorded in a doc comment on
-`Item.processes` and nothing enforced it.
+The compiled evaluator in `CircuitHdl.Plan` makes a **single ordered pass** over the combinational
+statements, and the lowering in `CircuitHdl.Circt` walks them once in the same order. Both are
+therefore only correct if a statement comes after everything that drives its inputs.
+`Module.settle` is not one of them: it runs the combinational blocks to a fixed point, with every
+wire ⊥ at the start, and visits them in an order of its own that is an optimisation only. This
+order is what lets one pass reach that fixed point, and on a module `Module.check` accepts it
+does.
+
+Until the mesh, every design in this package satisfied the single-pass assumption by construction
+-- `Item.processes` keeps source order, and a human writing a datapath writes it front to back --
+so the assumption was recorded in a doc comment on `Item.processes` and nothing enforced it.
 
 **The mesh is the first design for which no source order exists.** A switch's combinational logic
 drives `oJ.valid` *downstream* and reads `oJ.ready` back *upstream*, so for any two adjacent
@@ -35,9 +40,10 @@ in three of the scenarios in `CircuitHdlTest/Mesh.lean`.
 
 ### What the two failures looked like
 
-Worth recording, because they are different and only one of them is loud:
+Worth recording, because they are different and only one of them is loud. Both predate the fixed
+point, under which the first is a ⊥ and an error:
 
-- Under `Module.settle` an undriven read returns the signal's *previous* value, so the mesh worked
+- Under `Module.settle` an undriven read returned the signal's *previous* value, so the mesh worked
   but every `ready` arrived one tick late -- a performance bug wearing the clothes of a
   latency figure, and nothing in a delivery test would call it wrong.
 - Under the lowering it is worse. `Circt.lean`'s `lookupVal` falls back to a constant zero for a
@@ -51,9 +57,9 @@ The second is why this is a correctness fix and not a tidy-up. It is also exactl
 
 A genuine combinational cycle has no order. Rather than fail, `SettleOrder.of` emits the
 statements it could not order last, in source order, and names the signals that forced it in
-`SettleOrder.unresolved`. That reproduces exactly the old behaviour for such a design -- which is
-undefined-ish either way -- while giving a caller something to report. `Module.check` does not yet
-consult it; see the note at the end of this file.
+`SettleOrder.unresolved`. `Module.check` refuses every such design first, from each block's
+dependencies in `CircuitHdl.CombGraph`, and `Module.compile` and `Module.toVeir` refuse a
+non-empty `unresolved` as well, in case the two ever disagree about what a loop is.
 -/
 
 namespace CircuitHdl
@@ -111,9 +117,15 @@ end
 
 /-! ### The schedule -/
 
+/-- `d` names every element `t` names. `Signal.overlaps` asks whether they share one. -/
+def Signal.covers : Signal → Signal → Bool
+  | .sig x, .sig y => x == y
+  | .elem a i, .elem b j => a == b && i.isPrefixOf j
+  | _, _ => false
+
 /-- Combinational statements in an order where each one's inputs are already driven.
 
-`steps` is what `Module.settle` and the lowering walk. `unresolved` is empty for every design that
+`steps` is what the compiled evaluator and the lowering walk. `unresolved` is empty for every design that
 has a valid order; when it is not, the statements naming those signals sit at the end of `steps`
 in source order and read stale values, which is what happened everywhere before this existed. -/
 structure SettleOrder where
@@ -136,13 +148,21 @@ private def nub (xs : List Signal) : List Signal :=
 
 /-- Order `stmts` so every statement follows the statements that drive it.
 
+`blocks` are the combinational processes' bodies, in source order: whether a read sees an earlier
+write or the final value depends on which block it is in.
+
 Kahn's algorithm over the signal graph, taking the **lowest-numbered** ready statement at each
 step. That tie-break is what makes the schedule stable: a statement list that is already in
 dependency order comes back unchanged, so every design that worked before this function existed
 produces exactly the IR and exactly the trace it produced before. -/
-def of (stmts : List Stmt) : SettleOrder := Id.run do
+def of (blocks : List (List Stmt)) : SettleOrder := Id.run do
+  let stmts := blocks.flatten
   let n := stmts.length
   let arr := stmts.toArray
+  -- Which block each statement came from. Blocking assignment is sequential *within* a block, so
+  -- whether a read sees an earlier write or the block's final value depends on it.
+  let blockOf : Array Nat :=
+    (blocks.zipIdx.flatMap fun (b, k) => b.map fun _ => k).toArray
   let targets := arr.map (fun s => nub s.targets)
   let uses := arr.map (fun s => nub s.uses)
 
@@ -172,9 +192,17 @@ def of (stmts : List Stmt) : SettleOrder := Id.run do
   --
   -- Two kinds of edge, and an edge is recorded **once** however many signals justify it.
   --
-  -- *Read after write.* A statement waits for every statement driving a signal it reads -- unless
-  -- it drives that signal itself, in which case it takes none and the write-after-write chain is
-  -- what orders it. `x = x | y` reads the value from before this pass rather than its own result.
+  -- *Read after write*, and its converse. Where a read lands depends on the writes to the same
+  -- signal in the reader's own block:
+  --
+  -- - **Earlier writes in the block covering the read**: blocking assignment says the read sees
+  --   them. It waits for each of them, and every *later* write in the block waits for it -- a
+  --   write-after-read edge, without which the later write could run first and land under the
+  --   read. `y = 1; o = y; y = 9;` gives `o = 1`.
+  -- - **Otherwise** the read sees the value the signal has at the end of the settle, so it waits
+  --   for every writer, in its block or not. A statement writing what it reads then waits for
+  --   itself, which is a loop: `a = a | x` with nothing before it reads `a` before anything has
+  --   defined it this tick.
   --
   -- *Write after write.* A signal driven more than once has only the sequential meaning blocking
   -- assignment gives it, so its drivers keep their source order. Nothing flows along such an edge;
@@ -182,19 +210,31 @@ def of (stmts : List Stmt) : SettleOrder := Id.run do
   -- later write first and let an earlier one land on top, which is a wrong answer rather than a
   -- reported cycle -- `lateWrite` in `CircuitHdlTest/SettleOrder.lean` is that case.
   let mut preds : Array (Array Nat) := Array.replicate n #[]
-  let mut succs : Array (Array Nat) := Array.replicate n #[]
+  let mut war : Array (Array Nat) := Array.replicate n #[]
   for i in [0 : n] do
     let mut ps : Array Nat := #[]
     for u in uses[i]! do
-      if (targets[i]!.filter (·.overlaps u)).isEmpty then
-        for j in writers.getD u.name #[] do
-          if j != i && (targets[j]!.any (·.overlaps u)) && !ps.contains j then ps := ps.push j
+      let ws := (writers.getD u.name #[]).filter fun j => targets[j]!.any (·.overlaps u)
+      let earlier := ws.filter fun j => j < i && blockOf[j]! == blockOf[i]!
+      let covered := earlier.any fun j => targets[j]!.any (·.covers u)
+      for j in ws do
+        let later := j > i && blockOf[j]! == blockOf[i]!
+        if covered then
+          if j < i && blockOf[j]! == blockOf[i]! || blockOf[j]! != blockOf[i]! then
+            if !ps.contains j then ps := ps.push j
+          else if later && !war[i]!.contains j then war := war.modify i (·.push j)
+        else if !ps.contains j then ps := ps.push j
     for t in targets[i]! do
       for j in writers.getD t.name #[] do
         if j < i && (targets[j]!.any (·.overlaps t)) && !ps.contains j then ps := ps.push j
     preds := preds.set! i ps
-    for j in ps do
-      succs := succs.set! j ((succs[j]!).push i)
+  for i in [0 : n] do
+    for j in war[i]! do
+      if !preds[j]!.contains i then preds := preds.modify j (·.push i)
+  let mut succs : Array (Array Nat) := Array.replicate n #[]
+  for i in [0 : n] do
+    for j in preds[i]! do
+      succs := succs.modify j (·.push i)
 
   let mut indeg : Array Nat := preds.map (·.size)
 
@@ -250,17 +290,6 @@ process has no sensitivity list and assigns with blocking semantics, so the proc
 carried no meaning that statement order does not. It is also the point: the boundary is precisely
 what could not be ordered. -/
 def Module.settleOrder (m : Module) : SettleOrder :=
-  SettleOrder.of ((m.body.filter (!Process.isSequential ·)).flatMap Process.body)
-
-/-! ### What this does not do
-
-`Module.check` does not look at `SettleOrder.unresolved`, so a design with a combinational loop still
-passes the checker and then settles to whatever the stale-read order gives. Making that an error
-is the obvious next step and is deliberately not taken here: no design in this package has such a
-loop, so the rule would be added without a case that exercises it, and `AGENTS.md` is explicit
-that a check nothing can fail is worth nothing. The negative control in `CircuitHdlTest.SettleOrder`
-builds a loop on purpose and pins what `settleOrder` reports for it, which is the evidence a
-future rule would be built on.
--/
+  SettleOrder.of ((m.body.filter (!Process.isSequential ·)).map Process.body)
 
 end CircuitHdl
