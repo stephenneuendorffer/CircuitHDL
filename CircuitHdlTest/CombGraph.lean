@@ -275,4 +275,105 @@ undrivenWire: 'w' is a wire that nothing drives
 -- everything it writes.
 #guard passesMsg latchy [(`c, bit 1), (`a, w8 3)] = "[1]"
 
+
+/-! ### Six designs from review, where the check, the settle and the single pass disagreed
+
+Each design is accepted by `Module.check` and run on all three engines, or refused by it, and in
+both cases the three must not reach different answers for an accepted design.
+
+- **An overwritten division** must wait for its divisor. `y = x / z; y = 0;` computes a value no
+  one reads, but the statement still runs and still fails on a zero divisor, so the block is
+  ordered after `z` in either source order. The netlist reads 0 rather than failing, which is
+  the poison divergence `CircuitHdlTest/Circt.lean` pins: the poison is overwritten.
+- **Two element writes cover a dynamic read between them**, and a later write to one of the
+  elements lands after the read. `y` is 0 at `i = 0`, not the 2 written afterwards.
+- **An `if` that writes and then reads in each arm** reads nothing from outside itself, so it is
+  not its own predecessor in the statement order.
+-/
+
+module! overwrittenDivide #[] (clk : 1, x : 8) -> (y : 8) {
+  wire z : 8;
+  always_comb { y = x / z; y = 0; }
+  assign z = 0;
+}
+
+module! overwrittenDivideRev #[] (clk : 1, x : 8) -> (y : 8) {
+  wire z : 8;
+  assign z = 0;
+  always_comb { y = x / z; y = 0; }
+}
+
+module! coverTogether #[] (clk : 1, i : 1) -> (y : 8) {
+  wire a[2] : 8;
+  always_comb { a[0] = 0; a[1] = 1; y = a[i]; a[0] = 2; }
+}
+
+module! armLocal #[] (clk : 1, c : 1, x : 8) -> (y : 8) {
+  wire a : 8;
+  always_comb { if c { a = x; y = a; } else { a = x; y = a; } }
+}
+
+/--
+info: overwrittenDivide: ok | ref error: the right operand of / is zero | fast error: the right operand of / is zero
+overwrittenDivideRev: ok | ref error: the right operand of / is zero | fast error: the right operand of / is zero
+coverTogether: ok | agree [(some 0)] [(some 1)]
+armLocal: ok | agree [(some 3)] [(some 4)]
+-/
+#guard_msgs in #eval do
+  let x5 : List State := [[(`x, w8 5)]]
+  for (nm, m) in [("overwrittenDivide", overwrittenDivide),
+      ("overwrittenDivideRev", overwrittenDivideRev)] do
+    IO.println s!"{nm}: {checkMsg m} | ref {trace m.sim [`y] x5} | fast {trace m.fastSim [`y] x5}"
+  IO.println s!"coverTogether: {checkMsg coverTogether} | \
+    {agree coverTogether [`y] [[(`i, bit 0)], [(`i, bit 1)]]}"
+  IO.println s!"armLocal: {checkMsg armLocal} | \
+    {agree armLocal [`y] [[(`c, bit 0), (`x, w8 3)], [(`c, bit 1), (`x, w8 4)]]}"
+
+/-! The three refused.
+
+- **A read after a write on some paths only** has no single statement order: the read has to
+  follow the conditional write when `c` is high and the final write when it is low. The fixed
+  point computes the mixture, 1 and 2; the single pass cannot.
+- **A memory written outside an `always` block** persists past the settle that wrote it, which
+  makes it state, and a `seq.firmem` write port needs a clock; the check says so in the
+  lowering's words.
+- **A whole-array copy overwritten element by element is still a loop.** The fixed point settles
+  it, since `a = b` reads a `b` that is ⊥ and is skipped. A single pass cannot: `a = b` comes
+  before the element writes, and needs `b`, which needs `a` after them. Refusing it keeps the
+  check in step with the compiled evaluator and the lowering, both of which would refuse it too.
+-/
+
+module! readAfterOnePath #[] (clk : 1, c : 1) -> (y : 8) {
+  wire s : 8;
+  always_comb { if c { s = 1; } else { } y = s; s = 2; }
+}
+
+module! combMemWrite #[] (clk : 1, x : 8) -> (y : 8) {
+  memory m[4] : 8;
+  assign y = m[(0 : 2)];
+  assign m[(0 : 2)] = x;
+}
+
+module! copyThenElems #[] (clk : 1) -> (y : 8) {
+  wire a[2] : 8;
+  wire b[2] : 8;
+  always_comb { a = b; a[0] = 0; a[1] = 1; }
+  assign b = a;
+  assign y = b[1];
+}
+
+/--
+info: readAfterOnePath: 's' is read in a combinational process after a write that assigns it on some paths and not others, so the value read depends on the path. Assign it on every path before the read
+combMemWrite: memory 'm' is written outside an 'always' block; a seq.firmem write port needs a clock
+copyThenElems: combinational loop: a -> b -> a. A wire's value cannot depend on itself within one tick; break the loop with a register
+-/
+#guard_msgs in #eval do
+  for (nm, m) in [("readAfterOnePath", readAfterOnePath), ("combMemWrite", combMemWrite),
+      ("copyThenElems", copyThenElems)] do
+    IO.println s!"{nm}: {checkMsg m}"
+
+-- The refused read, settled anyway: the fixed point's mixture, which is what the check is
+-- protecting the single pass from having to reproduce.
+#guard trace readAfterOnePath.sim [`y] [[(`c, bit 0)], [(`c, bit 1)]] = "[(some 2)] [(some 1)]"
+
 end CircuitHdl

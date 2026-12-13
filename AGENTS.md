@@ -518,6 +518,31 @@ assignments:
 - **a latch**, a wire some path through its block does not assign;
 - **an undriven wire**, read or declared, element by element for an array.
 
+Two further refusals keep the single pass in step with the fixed point rather than keeping a wire
+defined. **A read after a write on some paths only** -- `if c { s = 1; } y = s; s = 2;` -- sees
+the conditional write when `c` is high and the final `s = 2` when it is low; the fixed point
+computes that mixture and no statement order does, so the netlist read 0 where the reference read
+2. And **a memory written outside an `always` block** is refused by the check in the lowering's
+words, since a store persists past the settle that made it.
+
+The sorter and the settle plan read the block the same way the check does, and all three were
+found out of step by review, each with a measured disagreement:
+
+- **Coverage is by what earlier writes assign on every path, together.** `a[0] = 0; a[1] = 1;
+  y = a[i]; a[0] = 2;` read 0 in the reference and 2 compiled, since neither element write
+  covered `a[i]` alone and the read was made to wait for `a[0] = 2`.
+- **An `if` is ordered by what its arms read from outside the arm**, `Stmt.extUses`. Counting an
+  arm's read of its own earlier write made `if c { a = x; y = a; } else { .. }` its own
+  predecessor, accepted by the check and refused as a loop compiled.
+- **The settle plan orders a block after everything it reads**, including a read whose result is
+  overwritten: `y = x / z; y = 0;` still divides. Ordering by final-value dependencies alone made
+  the reference report success or `divideByZero` according to source order.
+
+**`a = b; a[0] = 0; a[1] = 1;` beside `assign b = a;` is refused as a loop, deliberately.** The
+fixed point settles it, because `a = b` reads a ⊥ `b` and is skipped; a single pass cannot, since
+`a = b` precedes the element writes and needs `b`, which needs `a` after them. `copyThenElems` in
+`CircuitHdlTest/CombGraph.lean` pins the refusal.
+
 With those refused, one pass in `Module.settleOrder` reaches the fixed point, which is what the
 compiled evaluator and the lowering each do. They track no ⊥, so this is the claim their agreement
 with `Module.settle` rests on, and both also refuse a non-empty `settleOrder.unresolved` in case the

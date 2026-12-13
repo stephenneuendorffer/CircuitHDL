@@ -23,8 +23,10 @@ A wire can be left ⊥ in three ways, and each has a static rule here:
 - it is **assigned on some paths through its block and not others** -- a latch;
 - **nothing drives it**.
 
-With all three refused, the fixed point defines every wire, and a single pass in dependency
-order reaches it. That is what lets the compiled evaluator and the lowering, which each make one
+With all three refused, the fixed point defines every wire. A fourth rule keeps a single pass in
+dependency order able to reach it: a **read after a write on some paths only** -- `if c { s = 1;
+} y = s;` -- sees the block's write on one path and the settle's final value on the other, and no
+one order of the statements gives both. That is what lets the compiled evaluator and the lowering, which each make one
 pass in `SettleOrder` and track no ⊥, agree with the reference.
 
 **The dependency relation is per block, not per process graph.** Two blocks that read each other's
@@ -47,22 +49,6 @@ def Signal.nub (xs : List Signal) : List Signal :=
   xs.foldl (fun acc x => if acc.contains x then acc else acc ++ [x]) []
 
 /-! ### Dependencies through a block -/
-
-/-- Every element index under `prefix` of an array of shape `dims`, or `none` when the prefix
-is not a prefix of the shape. -/
-def elementsUnder (dims pre : List Nat) : List (List Nat) :=
-  let rest := dims.drop pre.length
-  (List.range (cellSize rest)).map fun k => pre ++ rowMajorIndex rest k
-
-/-- `cover` names every element of `t`: one signal covers it, or, for an array, every element
-under `t`'s prefix is covered by one. -/
-def coveredBy (arrays : List (Name × List Nat × Nat)) (cover : List Signal) (t : Signal) : Bool :=
-  cover.any (·.covers t) ||
-    match t, arrays.lookup t.name with
-    | .elem a pre, some (dims, _) =>
-        (elementsUnder dims pre).all fun i => cover.any (·.covers (.elem a i))
-    | _, _ => false
-
 
 /-- What each signal a block has written so far depends on: its value at this point in the block,
 as a function of signals read from outside the block. -/
@@ -132,10 +118,42 @@ def Process.depSummary (arrays : List (Name × List Nat × Nat)) (p : Process) :
   let env := Stmt.depStepList arrays [] p.body
   (Signal.nub (Stmt.targetsList p.body)).map fun t => (t, env.read arrays t)
 
+mutual
+
+/-- Every signal a statement reads from outside its block, given the block's writes so far in
+`env`, whether or not the value it computes survives a later write. -/
+def Stmt.readsStep (arrays : List (Name × List Nat × Nat)) (env : DepEnv) : Stmt → List Signal
+  | .assign _ e => env.readAll arrays e.uses
+  | .store m _ addr data =>
+      env.readAll arrays (addr.uses ++ data.uses) ++ env.read arrays (.sig m)
+  | .setElem _ _ _ _ data => env.readAll arrays data.uses
+  | .setDyn a _ _ idx data =>
+      env.readAll arrays (idx.flatMap Expr.uses ++ data.uses) ++ env.read arrays (.elem a [])
+  | .assignArr _ src => env.read arrays src.signal
+  | .if_ c t f =>
+      env.readAll arrays c.uses ++ Stmt.readsList arrays env t ++ Stmt.readsList arrays env f
+termination_by structural s => s
+
+def Stmt.readsList (arrays : List (Name × List Nat × Nat)) (env : DepEnv) :
+    List Stmt → List Signal
+  | [] => []
+  | s :: rest =>
+      Stmt.readsStep arrays env s ++ Stmt.readsList arrays (Stmt.depStep arrays env s) rest
+termination_by structural ss => ss
+
+end
+
 /-- The signals a block reads from outside itself: its own outputs read before it writes them,
-and everything it does not write at all. -/
+and everything it does not write at all.
+
+Every read counts, including one whose result a later statement overwrites. `depSummary` says
+what each output's *final value* depends on and drops such a read, which is right for a loop and
+wrong for an order: the settle runs the overwritten statement all the same, and a statement that
+fails -- a division by zero, an index out of range -- fails whether or not its result survives.
+Ordering by the summary alone ran `y = x / z; y = 0;` before `z` was defined, and the settle
+reported success or `divideByZero` according to source order. -/
 def Process.externalUses (arrays : List (Name × List Nat × Nat)) (p : Process) : List Signal :=
-  Signal.nub ((p.depSummary arrays).flatMap (·.2))
+  Signal.nub ((p.depSummary arrays).flatMap (·.2) ++ Stmt.readsList arrays [] p.body)
 
 /-! ### Loops -/
 
@@ -213,26 +231,6 @@ def combLoop? (arrays : List (Name × List Nat × Nat)) (held : NameSet) (procs 
 
 /-! ### Latches -/
 
-mutual
-
-/-- The signals a statement assigns on **every** path. A dynamic write assigns no element for
-certain, and a memory write is a port rather than an assignment, so neither counts. -/
-def Stmt.assignsAlways : Stmt → List Signal
-  | .if_ _ t f =>
-      let onT := Stmt.assignsAlwaysList t
-      let onF := Stmt.assignsAlwaysList f
-      onT.filter (fun x => onF.any (·.covers x)) ++ onF.filter (fun x => onT.any (·.covers x))
-  | .setDyn .. => []
-  | .store .. => []
-  | s => s.targets
-termination_by structural s => s
-
-def Stmt.assignsAlwaysList : List Stmt → List Signal
-  | [] => []
-  | s :: rest => Stmt.assignsAlways s ++ Stmt.assignsAlwaysList rest
-termination_by structural ss => ss
-
-end
 
 /-- The first output of a combinational block that some path through the block leaves
 unassigned, with the block. Only wires are considered: a memory is state written through a port,
@@ -243,6 +241,51 @@ def latch? (arrays : List (Name × List Nat × Nat)) (held : NameSet) (procs : L
     let always := Stmt.assignsAlwaysList p.body
     for t in Signal.nub (Stmt.targetsList p.body) do
       if !held.contains t.name && !coveredBy arrays always t then return some (t, p)
+  return none
+
+/-! ### Reads after a write on some paths -/
+
+/-- The first of `us` that an earlier write in the block may assign and does not assign on every
+path. `possible` is what earlier statements may write, `definite` what they write on every path. -/
+def partialAmong (arrays : List (Name × List Nat × Nat)) (possible definite : List Signal)
+    (us : List Signal) : Option Signal :=
+  us.find? fun u => possible.any (·.overlaps u) && !coveredBy arrays definite u
+
+mutual
+
+/-- The first read in a statement whose value depends on which path the block took to reach it. -/
+def Stmt.partialRead? (arrays : List (Name × List Nat × Nat)) (possible definite : List Signal) :
+    Stmt → Option Signal
+  | .if_ c t f =>
+      (partialAmong arrays possible definite c.uses).or
+        ((Stmt.partialReadList? arrays possible definite t).or
+          (Stmt.partialReadList? arrays possible definite f))
+  | s => partialAmong arrays possible definite s.uses
+termination_by structural s => s
+
+def Stmt.partialReadList? (arrays : List (Name × List Nat × Nat))
+    (possible definite : List Signal) : List Stmt → Option Signal
+  | [] => none
+  | s :: rest =>
+      (Stmt.partialRead? arrays possible definite s).or
+        (Stmt.partialReadList? arrays (possible ++ s.targets) (definite ++ s.assignsAlways) rest)
+termination_by structural ss => ss
+
+end
+
+/-- The first read in a combinational block of a signal that an earlier statement in the block
+assigns on some paths and not others, with the block.
+
+On a path that assigned it the read sees the block's own write; on the others it sees the value
+the signal ends the settle with. The fixed point computes that mixture, but no single order of the
+statements does -- the read has to come after the conditional write for one path and after the
+signal's final write for the other -- so the compiled evaluator and the lowering cannot agree with
+it. `if c { s = 1; } y = s; s = 2;` is the shape, and so is `a[0] = 0; y = a[i];`, where the
+element written and the element read coincide only for some `i`. -/
+def partialRead? (arrays : List (Name × List Nat × Nat)) (procs : List Process) :
+    Option (Signal × Process) := Id.run do
+  for p in procs.filter (!·.isSequential) do
+    if let some u := Stmt.partialReadList? arrays [] [] p.body then return some (u, p)
   return none
 
 /-! ### Undriven wires -/
