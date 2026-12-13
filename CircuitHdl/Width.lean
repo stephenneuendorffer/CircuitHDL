@@ -130,6 +130,13 @@ inductive CheckError where
   | unassignedOnSomePath : Signal → (proc : String) → CheckError
   /-- A wire, or a wire element, that nothing drives. -/
   | undriven : Signal → CheckError
+  /-- A read, in a combinational block, of a signal an earlier statement in the block assigns on
+  some paths and not others. The value read then depends on the path, which no single order of
+  the block's statements reproduces. The string says which block. -/
+  | readAfterSomePaths : Signal → (proc : String) → CheckError
+  /-- A memory written outside an `always` block. A memory is state, and a write outside a clocked
+  block persists past the settle that made it; a `seq.firmem` write port also needs a clock. -/
+  | combinationalMemoryWrite : Name → CheckError
   -- Inference
   /-- A width the surface syntax cannot pin down, such as a bare literal in a concatenation.
   Only the macro raises this; every node in the AST already carries its width. -/
@@ -200,6 +207,11 @@ def render : CheckError → String
       s!"'{x.source}' is assigned on some paths through {proc} and not others, which makes it a \
          latch. Assign it a default before the branch"
   | undriven x => s!"'{x.source}' is a wire that nothing drives"
+  | readAfterSomePaths x proc =>
+      s!"'{x.source}' is read in {proc} after a write that assigns it on some paths and not \
+         others, so the value read depends on the path. Assign it on every path before the read"
+  | combinationalMemoryWrite m =>
+      s!"memory '{m}' is written outside an 'always' block; a seq.firmem write port needs a clock"
   | indeterminate what =>
       s!"cannot infer a width for {what}; give it one with an ascription, as in (3 : 8)"
   | notStatic what => s!"this has to be fixed before the design runs, and it is not: {what}"
@@ -629,10 +641,16 @@ assigned on one path only depends on its own previous value on the other, which 
 would report as a loop through itself, and a latch is the clearer message. -/
 def Module.checkComb (m : Module) : Except CheckError Unit := do
   let held := m.heldNames
+  let mems := m.mems.map (·.1)
+  for p in m.body.filter (!·.isSequential) do
+    if let some t := (Stmt.targetsList p.body).find? (mems.contains ·.name) then
+      throw (.combinationalMemoryWrite t.name)
   if let some x := undriven? m.allArrays held m.wireSignals m.body then throw (.undriven x)
   if let some (x, p) := latch? m.allArrays held m.body then
     throw (.unassignedOnSomePath x p.describe)
   if let some path := combLoop? m.allArrays held m.body then throw (.combinationalLoop path)
+  if let some (x, p) := partialRead? m.allArrays m.body then
+    throw (.readAfterSomePaths x p.describe)
 
 /-- Check every process in a module against its declarations, every instance's bindings, that no
 signal has two driving processes, that each is assigned in a process of its declared kind, and

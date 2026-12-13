@@ -132,6 +132,64 @@ def Signal.covers : Signal → Signal → Bool
   | .elem a i, .elem b j => a == b && i.isPrefixOf j
   | _, _ => false
 
+/-- Every element index under `prefix` of an array of shape `dims`, or `none` when the prefix
+is not a prefix of the shape. -/
+def elementsUnder (dims pre : List Nat) : List (List Nat) :=
+  let rest := dims.drop pre.length
+  (List.range (cellSize rest)).map fun k => pre ++ rowMajorIndex rest k
+
+/-- `cover` names every element of `t`: one signal covers it, or, for an array, every element
+under `t`'s prefix is covered by one. -/
+def coveredBy (arrays : List (Name × List Nat × Nat)) (cover : List Signal) (t : Signal) : Bool :=
+  cover.any (·.covers t) ||
+    match t, arrays.lookup t.name with
+    | .elem a pre, some (dims, _) =>
+        (elementsUnder dims pre).all fun i => cover.any (·.covers (.elem a i))
+    | _, _ => false
+
+mutual
+
+/-- The signals a statement assigns on **every** path. A dynamic write assigns no element for
+certain, and a memory write is a port rather than an assignment, so neither counts. -/
+def Stmt.assignsAlways : Stmt → List Signal
+  | .if_ _ t f =>
+      let onT := Stmt.assignsAlwaysList t
+      let onF := Stmt.assignsAlwaysList f
+      onT.filter (fun x => onF.any (·.covers x)) ++ onF.filter (fun x => onT.any (·.covers x))
+  | .setDyn .. => []
+  | .store .. => []
+  | s => s.targets
+termination_by structural s => s
+
+def Stmt.assignsAlwaysList : List Stmt → List Signal
+  | [] => []
+  | s :: rest => Stmt.assignsAlways s ++ Stmt.assignsAlwaysList rest
+termination_by structural ss => ss
+
+end
+
+mutual
+
+/-- What a statement reads from outside itself: for an `if`, the condition and whatever each arm
+reads before the arm has assigned it on every path. A read an arm covers by its own earlier write
+is internal to the statement, and counting it makes an `if` that writes `a` and then reads it look
+like a statement reading its own output -- a loop where there is none. -/
+def Stmt.extUses (arrays : List (Name × List Nat × Nat)) : Stmt → List Signal
+  | .if_ c t f => c.uses ++ Stmt.extUsesList arrays [] t ++ Stmt.extUsesList arrays [] f
+  | s => s.uses
+termination_by structural s => s
+
+/-- `Stmt.extUses` over a sequence, given what the sequence has already assigned on every path. -/
+def Stmt.extUsesList (arrays : List (Name × List Nat × Nat)) (written : List Signal) :
+    List Stmt → List Signal
+  | [] => []
+  | s :: rest =>
+      (Stmt.extUses arrays s).filter (!coveredBy arrays written ·) ++
+        Stmt.extUsesList arrays (written ++ s.assignsAlways) rest
+termination_by structural ss => ss
+
+end
+
 /-- Combinational statements in an order where each one's inputs are already driven.
 
 `steps` is what the compiled evaluator and the lowering walk. `unresolved` is empty for every design that
@@ -164,7 +222,8 @@ Kahn's algorithm over the signal graph, taking the **lowest-numbered** ready sta
 step. That tie-break is what makes the schedule stable: a statement list that is already in
 dependency order comes back unchanged, so every design that worked before this function existed
 produces exactly the IR and exactly the trace it produced before. -/
-def of (blocks : List (List Stmt)) : SettleOrder := Id.run do
+def of (arrays : List (Name × List Nat × Nat)) (blocks : List (List Stmt)) : SettleOrder :=
+  Id.run do
   let stmts := blocks.flatten
   let n := stmts.length
   let arr := stmts.toArray
@@ -173,7 +232,11 @@ def of (blocks : List (List Stmt)) : SettleOrder := Id.run do
   let blockOf : Array Nat :=
     (blocks.zipIdx.flatMap fun (b, k) => b.map fun _ => k).toArray
   let targets := arr.map (fun s => nub s.targets)
-  let uses := arr.map (fun s => nub s.uses)
+  let uses := arr.map (fun s => nub (s.extUses arrays))
+  -- What each statement assigns on every path. A read is covered by the earlier writes in its
+  -- block only if these cover it, together: a write on one path covers nothing, and two element
+  -- writes cover an array read only between them.
+  let definite := arr.map Stmt.assignsAlways
 
   -- How many statements assign each signal, and which statements read each *declaration*. The
   -- reader index is keyed by name rather than by signal because a write to `a[3]` has to find the
@@ -225,7 +288,7 @@ def of (blocks : List (List Stmt)) : SettleOrder := Id.run do
     for u in uses[i]! do
       let ws := (writers.getD u.name #[]).filter fun j => targets[j]!.any (·.overlaps u)
       let earlier := ws.filter fun j => j < i && blockOf[j]! == blockOf[i]!
-      let covered := earlier.any fun j => targets[j]!.any (·.covers u)
+      let covered := coveredBy arrays (earlier.toList.flatMap (definite[·]!)) u
       for j in ws do
         let later := j > i && blockOf[j]! == blockOf[i]!
         if covered then
@@ -299,6 +362,6 @@ process has no sensitivity list and assigns with blocking semantics, so the proc
 carried no meaning that statement order does not. It is also the point: the boundary is precisely
 what could not be ordered. -/
 def Module.settleOrder (m : Module) : SettleOrder :=
-  SettleOrder.of ((m.body.filter (!Process.isSequential ·)).map Process.body)
+  SettleOrder.of m.allArrays ((m.body.filter (!Process.isSequential ·)).map Process.body)
 
 end CircuitHdl
