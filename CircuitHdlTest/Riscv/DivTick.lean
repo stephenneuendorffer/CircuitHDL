@@ -94,12 +94,12 @@ def comb (i : Inputs) (r : Regs) : Wires :=
 def next (i : Inputs) (r : Regs) : Regs :=
   let w := comb i r
   {
-    busy := (if i.rst = 1#1 then (BitVec.ofNat 1 0) else (if w.start = 1#1 then (BitVec.ofNat 1 1) else (if w.last = 1#1 then (BitVec.ofNat 1 0) else r.busy))),
-    cnt := (if i.rst = 1#1 then (BitVec.ofNat 7 0) else (if w.start = 1#1 then (BitVec.ofNat 7 64) else (if r.busy = 1#1 then (r.cnt - (BitVec.ofNat 7 1)) else r.cnt))),
-    doneR := (if i.rst = 1#1 then (BitVec.ofNat 1 0) else (if w.last = 1#1 then (BitVec.ofNat 1 1) else (if (i.take &&& r.doneR) = 1#1 then (BitVec.ofNat 1 0) else r.doneR))),
     num := (if w.start = 1#1 then w.ua else (if r.busy = 1#1 then ((BitVec.extractLsb 62 0 r.num) ++ w.qbit) else r.num)),
     rem := (if w.start = 1#1 then (BitVec.ofNat 65 0) else (if r.busy = 1#1 then (if w.ge = 1#1 then (w.t - r.dvsr) else w.t) else r.rem)),
     dvsr := (if w.start = 1#1 then ((BitVec.ofNat 1 0) ++ w.ub) else r.dvsr),
+    cnt := (if i.rst = 1#1 then (BitVec.ofNat 7 0) else (if w.start = 1#1 then (BitVec.ofNat 7 64) else (if r.busy = 1#1 then (r.cnt - (BitVec.ofNat 7 1)) else r.cnt))),
+    busy := (if i.rst = 1#1 then (BitVec.ofNat 1 0) else (if w.start = 1#1 then (BitVec.ofNat 1 1) else (if w.last = 1#1 then (BitVec.ofNat 1 0) else r.busy))),
+    doneR := (if i.rst = 1#1 then (BitVec.ofNat 1 0) else (if w.last = 1#1 then (BitVec.ofNat 1 1) else (if (i.take &&& r.doneR) = 1#1 then (BitVec.ofNat 1 0) else r.doneR))),
     negQ := (if w.start = 1#1 then (w.aNeg ^^^ w.bNeg) else r.negQ),
     negR := (if w.start = 1#1 then w.aNeg else r.negR),
     byZero := (if w.start = 1#1 then (BitVec.ofBool (i.b == (BitVec.ofNat 64 0))) else r.byZero),

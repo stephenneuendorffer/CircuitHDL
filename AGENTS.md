@@ -1635,6 +1635,38 @@ example imports `CircuitHdl.Syntax` and never the semantics. A probe run against
 editing the semantics reads the stale olean, and a bisection then points at code already fixed.
 Build `CircuitHdl.Semantics` by name.
 
+### A refinement for all time: the shift FIFO
+
+`CircuitHdlTest/Fifo/ShiftUnbounded.lean` proves `shiftFifo 4 8` refines `AbstractQueueModel`
+along **every** input sequence -- reset, data and both handshakes arbitrary on every tick -- where
+`CircuitHdlTest/Fifo/Shift.lean` checks schedules of a bounded length. Kernel-only, against
+`Module.settle` and `Module.stepClock` themselves, through the abstraction function the bounded
+check uses. It is the first result here about a sequential design that is neither bounded by a
+schedule nor stated about a model of the design.
+
+The structure is a simulation proof over the rendered model, and it is the reusable part:
+`tick` and `settle_eq` by `kernel_rfl`; one `step_ok` saying a tick preserves `count ≤ 4`, moves
+the abstraction as the queue moves and shows the queue's outputs; and an induction over the input
+list that never looks at the design. `step_ok` splits on the three control bits and the five
+reachable counts and closes each of the forty cases by `kernel_rfl` over symbolic data words.
+Serially under `taskset -c 12` the module reads 26.7 s and 27.0 s against an import floor of
+9.0 s and 8.7 s, measured with a file holding its imports alone.
+
+- **The renderer reaches arrays now**, as one field per element, which is all this needed: a
+  static index renders as a field name and `toState` reassembles the `.mem` cell.
+- **`decide` refuses a goal with free variables even when they are irrelevant.** `Inv (next i r)`
+  depends only on the controls and `count`, but the data words are free in the term, so it is
+  `Nat.le_of_ble_eq_true (by kernel_rfl)`. The elaborator's `rfl` also fails on the observation
+  equation that `kernel_rfl` closes.
+- **The controls are refutations, evaluated in the kernel.** Each mutant in
+  `CircuitHdlTest/Fifo/ShiftDesigns.lean` gets `¬ ∀ is, ..`, from a counterexample of two or three
+  ticks closed by `decide +kernel`. The kernel runs the design's settle concretely for these,
+  which is the plan reduction doing ordinary evaluation.
+- **Pushing before popping is CLEAN**, measured, while three other queue-side mutations fail
+  `step_ok`. The design's flags read the occupancy before the edge, so neither order is ever
+  exercised. The harness's choice of pop-first is invisible to this design and may not be to
+  another.
+
 ### Two costs, each a factor of ten or more
 
 - **Fold a chain's stages back into opaque functions as `simp` goes.** `Expr.eval` substitutes

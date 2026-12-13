@@ -21,6 +21,7 @@ import CircuitHdlTest.FifoHarness
 import CircuitHdlTest.Fifo.ShiftDesigns
 import CircuitHdlTest.Fifo.Shift
 import CircuitHdlTest.Fifo.ShiftNetlist
+import CircuitHdlTest.Fifo.ShiftUnbounded
 import CircuitHdlTest.Fifo.Pipe
 import CircuitHdlTest.Fifo.Imported
 import CircuitHdlTest.Fifo.Firrtl
@@ -88,6 +89,8 @@ pins the width-error messages, and `#guard` forces evaluation of the simulations
                                 tick where `valid` is asserted rather than only at a transfer
 - `CircuitHdlTest.Fifo.Shift` -- the shift-register FIFO: that it carries traffic, and that it
                                 refines the same two models by entirely different means
+- `CircuitHdlTest.Fifo.ShiftUnbounded` -- `shiftFifo 4 8` refining the contents model along every
+                                input sequence, by the kernel, through a typed model of one tick
 - `CircuitHdlTest.Fifo.Pipe`  -- the pipeline FIFO: a valid bit per stage, so the queue is not a
                                 dense prefix and the gaps between words are permanent
 - `CircuitHdlTest.Fifo.Imported` -- driving a `hw.module` this package did not build: the
