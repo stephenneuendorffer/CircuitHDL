@@ -2149,7 +2149,8 @@ registers**. Note that `Module.regs` is the whole declaration table and counts t
 22 here -- so the register count to quote is the `VeirBridge` pin.
 
 The sign fixup, the zero-divisor answers and the sequencer that runs the loop sixty-four times
-are each a wrapper around the recurrence and none of them is proved.
+are each a wrapper around the recurrence, and `CircuitHdlTest/Riscv/DivCorrect.lean` proves
+all three -- see "The divider, end to end" below.
 
 **The cheap half of the machinery for closing the gap is in place and unused**, as
 `riscvSteps` is for the single-cycle core: `divSteps` and `divEdge` are derived from the design
@@ -2212,16 +2213,37 @@ Four things are worth carrying forward from building it:
   `State` through would need `DivOn` preserved at every step.
 - **`norm_num` is Mathlib.** `2 ^ 64 = 2 * 2 ^ 63` goes through `omega`.
 
-**`CircuitHdlTest/Riscv/DivTick.lean` is a second route past that lemma**, and the shorter
-one: its `tick` already says the registers after a tick are the model's `next`, from any state of
-the design's shape, so what remains is that `next`'s `num` and `rem` are `hwStep` -- a `BitVec`
-equation -- and an induction over the model rather than over `State`. The account below is of
-the first route.
+#### The divider, end to end
 
-What separates `hw_divides` from `riscvDiv` itself is **one lemma**: that a state satisfying
-`DivOn` still satisfies it after a tick, with the registers advanced by `hwStep`. It is not
-proved, three attempts cost about half an hour of elaboration between them, and what came out
-of them is worth more than another attempt would be.
+`CircuitHdlTest/Riscv/DivCorrect.lean` closes the gap between `hw_divides` and `riscvDiv`.
+`riscvDiv_divides` says that from power-up, with `req` high and the operands held, `done` is
+low on ticks 1 to 64 and high from 65 on with `y` RISC-V's `div`, `divu`, `rem` or `remu` --
+veir's, through `spec_eq_riscv` -- for every operand pair, and that the answer holds while
+`take` is low. Kernel-only.
+
+It went by `CircuitHdlTest/Riscv/DivTick.lean`'s route rather than the one recorded below.
+`tick` hands back the model's next registers as a `toState`, so no invariant on `State` has to
+be re-established after a tick, and the sequencer is five lemmas about `next` --
+`next_start`, `next_busy`, `next_last`, `next_hold` and `final_y` -- with the iterations an
+induction over the model's registers. Serially under `taskset -c 12` the module reads 29.4 s
+twice, against an import floor of 7.6 s and 7.5 s.
+
+- **The step lemmas want `simp`, not `kernel_rfl`.** `next_start` with the other registers
+  free is a kernel mismatch: `doneR`'s hold arm tests `take &&& 0#1 = 1#1` with `take` free,
+  and `BitVec.and` on a variable does not reduce. `simp [next, comb]` decides it, and leaves
+  `next_busy` one `rfl` short over the restoring multiplexer.
+- **`hw_divides` needed restating as `BitVec` division** before the sign fixup could use it:
+  `BitVec.sdiv_eq` and `BitVec.srem_eq` are stated over `/` and `%`, so `hw_div` and `hw_mod`
+  are conditional rewrites over a non-zero divisor, and `simp` discharges the side condition at
+  `±b` from `b ≠ 0`.
+- **Each `DivBug` falsifies a different lemma**, measured by rendering `riscvDivBent` per bug
+  and re-running the proof: `noRemSign` and `noZero` fail `final_y`, `strictCmp` and `invBit`
+  fail `next_busy` and `next_last`, `shortCount` fails `next_start`. `riscvDivBent .ok` through
+  the same harness proves everything.
+
+The account below is of the first route, over `DivOn`, which stopped one lemma short: that a
+state satisfying `DivOn` still satisfies it after a tick, with the registers advanced by
+`hwStep`. Three attempts cost about half an hour of elaboration between them.
 
 **Reducing a tick as settle-edge-settle exceeds 4,000,000 heartbeats.** A settle writes only
 wires, and `DivOn` wants *values* for registers but only *widths* for wires, so it already
