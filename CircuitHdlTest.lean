@@ -37,6 +37,7 @@ import CircuitHdlTest.Riscv.Alu
 import CircuitHdlTest.Riscv.Model
 import CircuitHdlTest.Riscv.Div
 import CircuitHdlTest.Riscv.DivModel
+import CircuitHdlTest.Riscv.DivTick
 import CircuitHdlTest.Riscv.Programs
 import CircuitHdlTest.Riscv.Hazard
 import CircuitHdlTest.Riscv.Pipelined
@@ -138,6 +139,9 @@ pins the width-error messages, and `#guard` forces evaluation of the simulations
 - `CircuitHdlTest.Riscv.Div` -- the radix-2 divider against `Veir.Data.RISCV`'s four division
                                 functions, over the corners a program cannot reach and a
                                 pseudo-random sweep, plus five one-site mutations of it
+- `CircuitHdlTest.Riscv.DivTick` -- one clock tick of the divider proved equal, by the kernel,
+                                to one step of a typed `BitVec` model rendered from it, at every
+                                input and register value
 - `CircuitHdlTest.Riscv.Hazard` -- the pipeline's hazard policy over every case it can
                                 distinguish, and the bent twins each control is built from
 - `CircuitHdlTest.Riscv.Pipelined` -- the five-stage core compared at *retirement* rather than

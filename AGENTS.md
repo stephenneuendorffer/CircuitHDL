@@ -1529,7 +1529,7 @@ written beside its design agrees with whatever its author assumed twice. And it 
 result that **reduces a `module!` design symbolically** rather than running it, which required
 machinery nothing else here had needed.
 
-### A proof cannot go through `Module.settle`
+### A `simp` proof cannot go through `Module.settle`
 
 `SettleOrder.of` builds a `Std.HashMap` to index statements by the signals they read, and **a
 `Std.HashMap` does not reduce in the kernel at all**. The cause is not the key type: a `Nat`-keyed
@@ -1572,6 +1572,43 @@ state so the hypotheses are known to describe a state that exists.
 `CircuitHdl/Semantics.lean` grew the lemmas this needs: `lookup_setCell_self`/`_ne`,
 `get?_set_self`/`_ne`, `State.Holds` with `setChecked_of_holds`, `Value.ite_mk` and
 `Except.bind_ok`. `Value.atWidth_mk` moved there from `SelectChain.lean` for the same reason.
+
+### The kernel goes through `Module.settle`, over a literal state
+
+`simp` stops at `State.get?` and the kernel does not. Give the state as a **literal list of
+`(name, cell)` pairs with symbolic `BitVec` leaves** and every name comparison and width check in
+`Expr.eval` is between constants, so the kernel evaluates `Module.stepClock` -- fixed point, edge
+and all -- down to `BitVec` terms. `CircuitHdlTest/Riscv/DivTick.lean` proves one tick of
+`riscvDiv` equal to one step of a typed model that way, at every input and register value, in
+about 3 s and kernel-only. Neither the statement list nor a `settlesAs` `#guard` stands between
+that theorem and the design.
+
+Three things make it work, and each is easy to undo:
+
+- **`kernel_rfl`, not `rfl` or `decide`.** `CircuitHdl/KernelRfl.lean` assigns `Eq.refl` and
+  skips the elaborator's `isDefEq`, whose heuristics are what fail or crawl on these goals. A
+  failure then arrives as the kernel's `declaration type mismatch` -- for a goal that is false
+  *and* for one whose reduction stopped, so evaluate both sides at a concrete point before
+  concluding which.
+- **A `mux` chooses between bits, not between `Value`s.** `if c then tv else ⟨tv.width, fb⟩`
+  leaves the result's width behind a symbolic `ite` and every later width check stuck;
+  `⟨tv.width, if c then tv.bits else fb⟩` does not. Reverting it makes the divider's tick a
+  kernel mismatch.
+- **Everything the settle plan is built from reduces.** Four structures did not, each found by
+  bisecting with `kernel_rfl` probes: a `NameMap` or `NameSet` lookup (`Name.quickCmp` compares
+  hashes, and `mixHash` is an opaque extern), `Array.qsort` (well-founded recursion), `while`
+  (`partial`), and `Expr.uses` recursing through `flatMap` (which makes Lean fall back to
+  well-founded recursion). `Name ==`, Tarjan's `sccs`, `Array` folds and `for` over a range all
+  reduce. The cost is the plan for `mesh 4 13`: 7.2 s interpreted against 4.4 s, pinned to one core.
+
+The typed model -- `Inputs`, `Regs`, `Wires`, `comb`, `next`, `toState` -- is rendered by
+`scripts/RenderModel.lean`, which spells each operator the way `Expr.eval` reduces it. Nothing
+trusts the renderer: the theorem compares by reduction, so a rendering error fails the build.
+
+**`lake build CircuitHdl.Examples.Riscv.Div` does not rebuild `CircuitHdl.Semantics`**, since an
+example imports `CircuitHdl.Syntax` and never the semantics. A probe run against the design after
+editing the semantics reads the stale olean, and a bisection then points at code already fixed.
+Build `CircuitHdl.Semantics` by name.
 
 ### Two costs, each a factor of ten or more
 
@@ -2117,6 +2154,12 @@ Four things are worth carrying forward from building it:
   reasoning at all; the `State` work stays at one tick, where it was already done. Threading
   `State` through would need `DivOn` preserved at every step.
 - **`norm_num` is Mathlib.** `2 ^ 64 = 2 * 2 ^ 63` goes through `omega`.
+
+**`CircuitHdlTest/Riscv/DivTick.lean` is a second route past that lemma**, and the shorter
+one: its `tick` already says the registers after a tick are the model's `next`, from any state of
+the design's shape, so what remains is that `next`'s `num` and `rem` are `hwStep` -- a `BitVec`
+equation -- and an induction over the model rather than over `State`. The account below is of
+the first route.
 
 What separates `hw_divides` from `riscvDiv` itself is **one lemma**: that a state satisfying
 `DivOn` still satisfies it after a tick, with the registers advanced by `hwStep`. It is not
