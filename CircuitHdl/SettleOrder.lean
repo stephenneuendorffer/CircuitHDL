@@ -85,7 +85,16 @@ def Expr.uses : Expr → List Signal
   | .index m _ a => .sig m :: a.uses
   | .elem a _ _ i => [.elem a i]
   -- A dynamic read is a mux over every element, so it waits on all of them.
-  | .select a _ _ idx => .elem a [] :: idx.flatMap Expr.uses
+  | .select a _ _ idx => .elem a [] :: Expr.usesList idx
+termination_by structural e => e
+
+/-- `Expr.uses` over a list, spelled out rather than as `flatMap` so that the recursion is
+structural: through `flatMap` Lean compiles it by well-founded recursion, which the kernel does
+not unfold, and `Module.settle` reaches this. -/
+def Expr.usesList : List Expr → List Signal
+  | [] => []
+  | e :: rest => e.uses ++ Expr.usesList rest
+termination_by structural es => es
 
 end
 
@@ -103,7 +112,7 @@ def Stmt.uses : Stmt → List Signal
   -- Only the address and the data. The *netlist's* decoder also reads each element, to hold the
   -- ones it does not write -- which is a latch, and why a combinational `setDyn` is refused by
   -- the lowering rather than ordered here.
-  | .setDyn _ _ _ idx data => idx.flatMap Expr.uses ++ data.uses
+  | .setDyn _ _ _ idx data => Expr.usesList idx ++ data.uses
   -- An array copy reads the whole source place and writes the whole destination one, both at
   -- prefix granularity, so neither has to be expanded element by element.
   | .assignArr _ src => [src.signal]

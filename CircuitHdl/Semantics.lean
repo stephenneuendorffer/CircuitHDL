@@ -158,14 +158,16 @@ has to say what the statements after an assignment read. `CircuitHdl.SelectChain
 this -- it reasons about a single `Expr.eval` -- and these lemmas are what take the same style of
 proof from one expression to a whole process.
 
-**They are the only way in.** A state cannot be given concretely instead: `State.get?` is a
-`List.lookup` whose `BEq Name` lands in a `match` scrutinee, and `simp` will not evaluate one
-there, which is the blocker `AGENTS.md` already records for `Module.check`. Nor can the proof
-reach the statements through `Module.settle`, which builds `NameMap`s and loops over a pass count,
-or through `Module.settleOrder`, since `SettleOrder.of` builds a `Std.HashMap`, which does not
-reduce in the kernel at all -- see `AGENTS.md` for why. A proof reduces the statement list, and a
-`#guard` beside it checks the list against `Module.settle`. What is left is an abstract `σ`
-carrying hypotheses, exactly as `State.HoldsArray` does one module over. -/
+**They are the way in for `simp`.** `State.get?` is a `List.lookup` whose `BEq Name` lands in
+a `match` scrutinee, and `simp` will not evaluate one there, which is the blocker `AGENTS.md`
+already records for `Module.check`. A `simp` proof therefore reduces the statement list against
+an abstract `σ` carrying hypotheses, exactly as `State.HoldsArray` does one module over, and a
+`#guard` beside it checks the list against `Module.settle`.
+
+The kernel has the evaluation `simp` lacks. Over a state given as a literal list with symbolic
+`BitVec` leaves it reduces `Module.settle` and `Module.stepClock` themselves, by `kernel_rfl`;
+`CircuitHdlTest/Riscv/DivTick.lean` is the instance. `Module.settleOrder` remains out of reach,
+since `SettleOrder.of` builds a `Std.HashMap` -- see `AGENTS.md` for why. -/
 
 /-- Everything here is `do` notation over `Except`, so a successful step has to get out of the
 way before the next one is visible. -/
@@ -428,7 +430,10 @@ def Expr.eval (σ : State) : Expr → Except EvalError Value
       let tv ← Expr.eval σ t
       let fv ← Expr.eval σ f
       let fb ← fv.atWidth tv.width "mux branches"
-      .ok (if cb = 1#1 then tv else ⟨tv.width, fb⟩)
+      -- The choice is between the bits, beneath a width fixed by `tv`. Choosing between two
+      -- `Value`s leaves the width of the result behind an `ite` on a symbolic condition, where
+      -- every later width check stops the kernel.
+      .ok ⟨tv.width, if cb = 1#1 then tv.bits else fb⟩
   | .concat a b => do
       let av ← Expr.eval σ a
       let bv ← Expr.eval σ b
@@ -669,8 +674,7 @@ This is **not** the settle. It is what the compiled evaluator in `CircuitHdl.Pla
 lowering in `CircuitHdl.Circt` do: run every combinational statement once, in
 `Module.settleOrder`. On a module `Module.check` accepts the two agree -- with every wire driven,
 assigned on every path and free of loops, one pass in dependency order reaches the fixed point
-`Module.settle` computes -- and the symbolic proofs reduce this rather than the fixed point,
-which builds `NameMap`s the kernel does not reduce through. -/
+`Module.settle` computes -- and the `simp` proofs reduce this rather than the fixed point. -/
 def Module.settleWith (order : SettleOrder) (σ : State) : Except EvalError State :=
   Stmt.execBlockingList σ order.steps
 
@@ -696,32 +700,40 @@ so a block outside every cycle runs exactly once. Only a component that is a cyc
 Definedness is an `Array Bool` over the wires -- every scalar wire and every element of a wire
 array -- and each statement carries the slots it reads and writes, resolved once per module.
 Registers, inputs and memories are not wires and always have a value.
+
+**The kernel reduces all of it**, and the structures are chosen for that: an association list
+rather than a `NameMap`, whose `Name.quickCmp` compares hashes built by the opaque `mixHash`;
+`insertionSort` and an index by first block rather than `Array.qsort`, a well-founded recursion;
+a bounded `for` rather than `while`, which is `partial`; and `Expr.uses` written structurally.
+Any one of those stops `kernel_rfl` on `Module.settle`, as a `declaration type mismatch` rather
+than as an error naming the culprit. Building the plan for `mesh 4 13` costs 7.2 s interpreted
+against 4.4 s with a `NameMap`; `Module.sim` builds the plan once.
 -/
 
 /-- Where each wire's definedness bit lives. -/
 structure WireSlots where
   /-- The first slot of each wire declaration, and its shape when it is an array. -/
-  index : NameMap (Nat × Option (List Nat))
+  index : List (Name × Nat × Option (List Nat))
   /-- Each slot as a signal, and its offset in its array's cell. -/
   signals : Array (Signal × Option Nat)
 
 /-- One slot per scalar wire and per element of a wire array, from `Module.wireSignals`. -/
 def WireSlots.of (m : Module) : WireSlots := Id.run do
-  let mut index : NameMap (Nat × Option (List Nat)) := {}
+  let mut index : List (Name × Nat × Option (List Nat)) := []
   let mut sigs : Array (Signal × Option Nat) := #[]
   for s in m.wireSignals do
     match s, m.allArrays.lookup s.name with
     | .elem a _, some (dims, _) =>
-        index := index.insert a (sigs.size, some dims)
+        index := (a, sigs.size, some dims) :: index
         for k in [0 : cellSize dims] do sigs := sigs.push (.elem a (rowMajorIndex dims k), some k)
     | _, _ =>
-        index := index.insert s.name (sigs.size, none)
+        index := (s.name, sigs.size, none) :: index
         sigs := sigs.push (s, none)
   return ⟨index, sigs⟩
 
 /-- The slots a signal names, which is none for a signal that is not a wire. -/
 def WireSlots.slotsOf (w : WireSlots) (s : Signal) : Array Nat :=
-  match w.index.find? s.name, s with
+  match w.index.lookup s.name, s with
   | none, _ => #[]
   | some (base, none), _ => #[base]
   | some (base, some dims), .sig _ => (Array.range (cellSize dims)).map (base + ·)
@@ -751,7 +763,7 @@ def SettleStmt.ofStmt (w : WireSlots) : Stmt → SettleStmt
       .ite c (w.slotsOfAll c.uses) (SettleStmt.ofList w t) (SettleStmt.ofList w f)
         (w.slotsOfAll (Stmt.targetsList t ++ Stmt.targetsList f))
   | s@(.setDyn a _ ds idx _) =>
-      match w.index.find? a with
+      match w.index.lookup a with
       | some (base, some _) =>
           .dyn s (w.slotsOfAll s.uses) a base ds idx (w.slotsOf (.elem a []))
       | _ => .leaf s (w.slotsOfAll s.uses) #[]
@@ -863,6 +875,16 @@ def sccs (succs : Array (Array Nat)) : Array (Array Nat) := Id.run do
         if let some (u, _) := frames.back? then low := low.set! u (min low[u]! low[v]!)
   return out.reverse
 
+/-- Ascending order, by structural recursion so that the kernel reduces it, as it does not
+`Array.qsort`. The lists sorted are a component's blocks, almost always one. -/
+def insertionSort : List Nat → List Nat
+  | [] => []
+  | x :: xs => ins x (insertionSort xs)
+where
+  ins (x : Nat) : List Nat → List Nat
+    | [] => [x]
+    | y :: ys => if x ≤ y then x :: y :: ys else y :: ins x ys
+
 /-- The same components in a topological order that keeps source order wherever the graph
 allows: Kahn's algorithm over the components, taking the one whose first block comes earliest
 whenever several are ready. That is `SettleOrder.of`'s tie-break, and for the same reason: a
@@ -883,14 +905,19 @@ def stableOrder (succs : Array (Array Nat)) (comps : Array (Array Nat)) : Array 
       if c != c' && !csuccs[c]!.contains c' then
         csuccs := csuccs.modify c (·.push c')
         indeg := indeg.modify c' (· + 1)
-  -- Components by their first block, which is where a reader of the source would put them.
-  let byFirst := (Array.range n).qsort fun c c' =>
-    (comps[c]!.foldl min succs.size) < (comps[c']!.foldl min succs.size)
+  -- Components by their first block, which is where a reader of the source would put them. The
+  -- components partition the blocks, so no two share a first block and indexing by it sorts.
+  let mut firstOf : Array (Option Nat) := Array.replicate succs.size none
+  for h : c in [0 : n] do
+    firstOf := firstOf.set! (comps[c].foldl min succs.size) (some c)
+  let byFirst := firstOf.filterMap id
   let mut done : Array Bool := Array.replicate n false
   let mut out : Array (Array Nat) := #[]
   let mut lo := 0
   for _ in [0 : n] do
-    while lo < n && done[byFirst[lo]!]! do lo := lo + 1
+    -- A bounded `for` rather than `while`, which is `partial` and opaque to the kernel.
+    for _ in [lo : n] do
+      if done[byFirst[lo]!]! then lo := lo + 1 else break
     let mut pick : Option Nat := none
     for k in [lo : n] do
       let c := byFirst[k]!
@@ -899,7 +926,7 @@ def stableOrder (succs : Array (Array Nat)) (comps : Array (Array Nat)) : Array 
         break
     let some c := pick | break
     done := done.set! c true
-    out := out.push (comps[c]!.qsort (· < ·))
+    out := out.push (insertionSort comps[c]!.toList).toArray
     for c' in csuccs[c]! do indeg := indeg.modify c' (· - 1)
   return out
 
