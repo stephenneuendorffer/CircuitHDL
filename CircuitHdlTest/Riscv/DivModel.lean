@@ -20,10 +20,10 @@ are written to agree, and the check below is what notices when they stop. That i
 ### What would close it
 
 One step of the design equal to one `DivModel.step`, and then induction over the sixty-five
-ticks. The machinery exists: `Module.settle` cannot be reduced in the kernel -- `SettleOrder.of`
-builds a `Std.HashMap` and `USize.size` is stuck on an `opaque` -- so a theorem reduces
-`Stmt.execBlockingList` over the design's own statements with a `#guard` pinning
-`settleOrder.steps`, exactly as `CircuitHdlTest/Riscv/Alu.lean` does today.
+ticks. This file reduces `Stmt.execBlockingList` over the design's own statements with `simp`,
+with a `#guard` pinning `settleOrder.steps`, exactly as `CircuitHdlTest/Riscv/Alu.lean` does.
+`CircuitHdlTest/Riscv/DivTick.lean` reduces `Module.stepClock` itself in the kernel instead, over
+a literal state, and is the shorter route to the step.
 
 **The divider is the one design here where that looks affordable.** `AGENTS.md` calls an
 induction over `Sim.stepClock` implausible, and the reason it gives is scale -- "settle-edge-
