@@ -11,6 +11,7 @@ import CircuitHdl.SettleOrder
 import CircuitHdl.SelectChain
 import CircuitHdl.Syntax
 import CircuitHdl.Semantics
+import CircuitHdl.KernelRfl
 import CircuitHdl.Plan
 import CircuitHdl.Transactions
 import CircuitHdl.Circt
@@ -55,6 +56,8 @@ The language itself:
                             order is not one
 - `CircuitHdl.Syntax`    -- the `module!` surface syntax, its lowering and width inference
 - `CircuitHdl.Semantics` -- evaluation over core `BitVec`
+- `CircuitHdl.KernelRfl` -- a tactic closing an equation by `Eq.refl`, checked by the kernel
+                            alone, for reducing a design over a state with symbolic leaves
 - `CircuitHdl.Plan`      -- the same semantics with names resolved to slots and the state in one
                             flat `Array`, which is about 170x faster on the mesh. `Semantics` is
                             the specification; this is what a long run should execute

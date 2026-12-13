@@ -161,6 +161,7 @@ theorem eval_mux_eq {σ : State} {c t f : Expr} {b : BitVec 1} {tv fv : Value}
   simp only at hw
   subst hw
   simp only [Expr.eval, hc, ht, hf, Except.bind_ok, Value.atWidth_mk]
+  split <;> rfl
 
 /-- The address comparison one arm tests, as a decision about the address's value.
 

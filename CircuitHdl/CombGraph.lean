@@ -272,12 +272,19 @@ def undriven? (arrays : List (Name × List Nat × Nat)) (free : NameSet) (wires 
 -- anything an `always` block writes, and a declared `reg` that nothing assigns, which keeps its
 power-up value. A `reg` a combinational process assigns is a wire whatever its declaration says;
 `Module.checkKinds` reports the declaration, and a module built by hand may not have been
-checked. -/
-def Module.heldNames (m : Module) : NameSet :=
+checked.
+
+A list rather than a `NameSet`, since `Module.settle` reaches it through `Module.wireSignals` and
+the kernel does not reduce a `NameSet` lookup. -/
+def Module.heldList (m : Module) : List Name :=
   let seq := ((m.body.filter (·.isSequential)).flatMap Process.targets).map Signal.name
   let comb := ((m.body.filter (!·.isSequential)).flatMap Process.targets).map Signal.name
   let regs := (m.kinds.filter fun (x, k) => k == .reg && !comb.contains x).map (·.1)
-  (m.inputs.map Port.name ++ m.mems.map (·.1) ++ regs ++ seq).foldl NameSet.insert {}
+  m.inputs.map Port.name ++ m.mems.map (·.1) ++ regs ++ seq
+
+/-- `heldList` as a set, for the callers that test membership often. -/
+def Module.heldNames (m : Module) : NameSet :=
+  m.heldList.foldl NameSet.insert {}
 
 /-- The signals a settle defines: everything a combinational process assigns, every declared
 `wire`, and every output, less `heldNames`. An array is listed whole. Each is ⊥ at the start of a
@@ -287,7 +294,7 @@ it.
 Decided per declaration, as the lowering decides wire or register: an array an `always` block
 writes any element of is state throughout. -/
 def Module.wireSignals (m : Module) : List Signal :=
-  let state := m.heldNames
+  let state := m.heldList
   let comb := ((m.body.filter (!·.isSequential)).flatMap Process.targets).map Signal.name
   let declared := (m.kinds.filter (·.2 == .wire)).map (·.1)
   let outs := m.outputs.map Port.name
