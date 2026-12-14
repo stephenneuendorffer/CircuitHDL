@@ -42,6 +42,7 @@ import CircuitHdlTest.Riscv.DivTick
 import CircuitHdlTest.Riscv.DivCorrect
 import CircuitHdlTest.Riscv.PipeTick
 import CircuitHdlTest.Riscv.PipeDiv
+import CircuitHdlTest.Riscv.PipeDecode
 import CircuitHdlTest.Riscv.Programs
 import CircuitHdlTest.Riscv.Hazard
 import CircuitHdlTest.Riscv.Pipelined
@@ -157,6 +158,9 @@ pins the width-error messages, and `#guard` forces evaluation of the simulations
 - `CircuitHdlTest.Riscv.PipeDiv` -- the five-stage core meeting the divider's contract: idle
                                 when a division enters EX, EX held until the answer, the answer
                                 latched into EX/MEM, for every input stream, by the kernel
+- `CircuitHdlTest.Riscv.PipeDecode` -- the five-stage core decoding what a synchronous
+                                instruction memory holds, and a fetched division retiring that
+                                instruction's result, by the kernel
 - `CircuitHdlTest.Riscv.Hazard` -- the pipeline's hazard policy over every case it can
                                 distinguish, and the bent twins each control is built from
 - `CircuitHdlTest.Riscv.Pipelined` -- the five-stage core compared at *retirement* rather than

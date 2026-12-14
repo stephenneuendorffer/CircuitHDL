@@ -1713,9 +1713,32 @@ reducing a tick of a 127-wire core -- was paid once in `PipeTick` and every lemm
   while EX is held (`divTake := ~memBusy`) falsifies `take_of_hold`; reading `divReq` as the
   divider's `take` falsifies `next_div`.
 
-What stays open is that `exA` and `exB` are the right register values -- forwarding -- and that
-the instruction in ID/EX is the one the program put there, which is a decode invariant over
-the fetch protocol.
+What stays open is that `exA` and `exB` are the right register values -- forwarding -- and
+which instruction is in ID/EX, which the next section answers.
+
+### The core decodes what its program holds
+
+`CircuitHdlTest/Riscv/PipeDecode.lean` closes the other half: which instruction is in ID/EX.
+The environment is a synchronous instruction memory -- the word on `instr` is the program's word
+at the address presented a tick earlier -- stated as `Served` over an input stream, and the
+invariant `Fetched` carries the previous address as a ghost. `div_executes` composes the
+invariant with `PipeDiv`: from power-up under the protocol, a division moved into EX is a division
+instruction by the ISA's encoding table, and EX/MEM latches veir's `div`/`divu`/`rem`/`remu` of
+the operands EX presented. **1.96 s on core 100 against a 1.13 s floor**, twice.
+
+- **The specification is written against the ISA's table, not the design's spelling.** The
+  design tests `funct3[2]`; `divOp?` enumerates `funct3` 4 to 7. `isDivBits_iff` is the bridge,
+  and a 3-bit field needs a hand case split: `decide` refuses a goal with the other two fields
+  free, and the `BitVec` constructor carries a proof term `decide` also refuses.
+- **`if_pos`, `if_neg` and their named replacements are all deprecated on this toolchain.**
+  The module carries `ite1`/`ite0`, the literal one-bit cases by `rfl`.
+- **A flush's clear of `fd_held` is invisible to decoding, and the proof says why**: `fd_held`
+  is read only under `fd_valid`, which returns to 1 only on a tick that also clears `fd_held`.
+  The other six controls each falsify one named theorem; the module header lists them.
+
+What stays open is forwarding: `Decoded` provides the register numbers, and the claim that EX's
+operands are the values of `rs1` and `rs2` is a separate invariant over the register file and
+the bypass paths.
 
 ### A refinement for all time: the shift FIFO
 
