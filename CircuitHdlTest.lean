@@ -40,6 +40,7 @@ import CircuitHdlTest.Riscv.Div
 import CircuitHdlTest.Riscv.DivModel
 import CircuitHdlTest.Riscv.DivTick
 import CircuitHdlTest.Riscv.DivCorrect
+import CircuitHdlTest.Riscv.PipeTick
 import CircuitHdlTest.Riscv.Programs
 import CircuitHdlTest.Riscv.Hazard
 import CircuitHdlTest.Riscv.Pipelined
@@ -150,6 +151,8 @@ pins the width-error messages, and `#guard` forces evaluation of the simulations
                                 for every operand pair, sixty-five ticks after a request, by the
                                 kernel; and the contract a core relies on, with every input but
                                 the starting one free
+- `CircuitHdlTest.Riscv.PipeTick` -- one clock tick of the five-stage core proved equal, by the
+                                kernel, to one step of a typed `BitVec` model rendered from it
 - `CircuitHdlTest.Riscv.Hazard` -- the pipeline's hazard policy over every case it can
                                 distinguish, and the bent twins each control is built from
 - `CircuitHdlTest.Riscv.Pipelined` -- the five-stage core compared at *retirement* rather than

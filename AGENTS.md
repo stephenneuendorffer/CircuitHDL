@@ -1652,6 +1652,27 @@ example imports `CircuitHdl.Syntax` and never the semantics. A probe run against
 editing the semantics reads the stale olean, and a bisection then points at code already fixed.
 Build `CircuitHdl.Semantics` by name.
 
+### The five-stage core's tick, by the same route
+
+`CircuitHdlTest/Riscv/PipeTick.lean` proves one tick of `riscvPipelined` equal to one step of its
+rendered model -- 3 inputs, 90 registers, 127 wires, three flattened instances -- by `kernel_rfl`,
+kernel-only. It took the two fixes in the list above and nothing else: once every expression
+reduced, the whole `Module.stepClock` did.
+
+**It costs 101.5 s on core 100, twice, against an import floor of 1.1 s**, and that is the
+per-module budget almost exactly. Where it goes, measured by probing each stage of
+`SettlePlan.of` on its own: 75 s to build the plan through `stableOrder`, of which `sccs` is
+25 s. A kernel `Array` is a `List`, so every `get!` and `set!` in Tarjan's and Kahn's loops is
+linear in the block count, and the core has 127 blocks against the divider's 13. The two settles
+of a tick share one plan. **So the next design this size wants a cheaper plan, not a split
+module**: the tick is one declaration and a declaration is serial.
+
+- **The order does not come for free from source order.** Twelve of the core's 220 block edges
+  point backwards, against none in the divider and the shift FIFO, so a fast path for a module
+  already in dependency order would not apply here.
+- Two model mutations -- `pc + 8` for `pc + 4` in `next`, and two register-file entries swapped
+  in the `rf1` read -- each falsify `tick` and leave `initState_eq` standing.
+
 ### A refinement for all time: the shift FIFO
 
 `CircuitHdlTest/Fifo/ShiftUnbounded.lean` proves `shiftFifo 4 8` refines `AbstractQueueModel`

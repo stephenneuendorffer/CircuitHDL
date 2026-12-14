@@ -8,6 +8,7 @@ import CircuitHdl.Semantics
 import CircuitHdl.SettleOrder
 import CircuitHdl.Examples.Riscv.Div
 import CircuitHdl.Examples.Fifo.Shift
+import CircuitHdl.Examples.Riscv.Pipelined
 open CircuitHdl
 
 /-!
@@ -28,7 +29,8 @@ therefore a kernel error in the test module rather than a wrong model.
 
 Supported: scalar signals and the operators below, one clock, combinational blocks that are
 straight-line assignments, and an array read and written at static indices, which becomes one
-field per element. A dynamic index, a memory or a combinational `if` renders as `UNSUPPORTED`.
+field per element. A dynamic read renders as `Expr.eval` takes it when the index's width confines
+it to the array. A dynamic write, a memory or a combinational `if` renders as `UNSUPPORTED`.
 -/
 
 /-- A Lean identifier for a signal: `s.valid` is `s_valid`, element `k` of `r` is `r_k`. -/
@@ -68,6 +70,11 @@ partial def render (ref : Lean.Name → String) (elemRef : Lean.Name → Nat →
   | .var x => ref x
   | .lit w n => s!"(BitVec.ofNat {w} {n})"
   | .elem a _ ds idx => elemRef a (rowMajorOffset ds idx)
+  -- An index whose width confines it to the array: the words, chosen among at the offset.
+  | .select a _ ds idx =>
+      let ws := (List.range (ds.foldl (· * ·) 1)).map (elemRef a)
+      let is := idx.map fun e => s!"BitVec.toNat {render ref elemRef e}"
+      s!"(List.getD [{String.intercalate ", " ws}] (rowMajorOffset {ds} [{String.intercalate ", " is}]) 0)"
   | .bin op _ a b =>
       let o := match op with
         | .add => "+" | .sub => "-" | .mul => "*" | .and => "&&&" | .or => "|||"
@@ -144,7 +151,8 @@ def model (m : Module) : String := Id.run do
     s!"def inputsOf (i : Inputs) : State :=\n  [{String.intercalate ",\n   " ins}]\n"
 
 /-- The designs the script knows, selected by the `DESIGN` environment variable. -/
-def designs : List (String × Module) := [("riscvDiv", riscvDiv), ("shiftFifo4x8", shiftFifo 4 8)]
+def designs : List (String × Module) := [("riscvDiv", riscvDiv), ("shiftFifo4x8", shiftFifo 4 8),
+  ("riscvPipelined", riscvPipelined)]
 
 #eval show IO Unit from do
   let d := (← IO.getEnv "DESIGN").getD "riscvDiv"
