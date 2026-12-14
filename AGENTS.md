@@ -189,6 +189,19 @@ and small is what success looks like.
 like. Under `taskset -c 12` the mesh figure was 123.3-125.7 ms across five runs. This is a
 different effect from the queueing artifact above and needs a different remedy.
 
+**And check the clock of the core you pin to.** On 2026-12-13 every core of socket 0 ran at
+**400 MHz under load**, against 3.7 GHz on socket 1, read from `scaling_cur_freq` while a busy
+loop held the core. `CircuitHdlTest/Riscv/PipeTick.lean` read 640 s on cores 12 and 20 and 102 s
+on core 100 -- the same file, the same binary, and a stable figure on each side, which is what
+made it look like a property of the module. Core 12 is on socket 0, so the 123 ms mesh tick above
+may be this rather than NUMA; nothing recorded says what the clock was then. `scripts/profile.sh`
+now spins a single pinned core for a second first and warns when it runs below half its rated
+clock. Pin to a core it does not warn about, and say which core a figure came from.
+
+Recorded figures in this file taken under `taskset -c 12` are internally comparable only if the
+socket's clock did not move between them, and nothing checked that. Treat a large difference
+between two of them with suspicion until both are re-measured on a core known to be at speed.
+
 ## Tests are compile-time, and a test is not a proof
 
 A green build *is* a passing run. There is no runner. But the forms differ in what they buy:
@@ -492,21 +505,128 @@ brace-matching scan rather than assumed. `ifOutside` in `CircuitHdlTest/Syntax.l
 refusal and reddens when it is disabled; `ifTernary` against `ifComb` checks the two remaining
 spellings agree on all eight inputs.
 
+## Settling is a least fixed point over the combinational blocks
+
+At the start of every settle each **wire** is ⊥; registers, inputs and memories keep their values.
+The combinational blocks -- an `always_comb`, a loose `assign`, an instance connection -- run
+repeatedly, each as a unit with blocking assignment inside, until nothing changes. The lattice is
+flat and every operator **strict**: a statement reading a ⊥ leaves its targets ⊥, an `if` on a ⊥
+condition leaves both arms' targets ⊥. A value computed in a settle never changes, and a wire still
+⊥ at the end is `undefinedAfterSettle`. `Module.settle` in `CircuitHdl/Semantics.lean` is that,
+and it is the specification.
+
+**Two blocks reading each other's outputs is legal**, and is what the iteration is for: a handshake
+drives `valid` one way and `ready` the other. What cannot settle is a *wire* depending on itself.
+**The visiting order is an optimisation**: blocks are grouped into the strongly connected
+components of "B reads what A writes" and visited in topological order, ties broken by source
+order as `SettleOrder.of` breaks them, so only a cyclic component iterates. `Module.settlePasses`
+reports how many passes each one took, and `CircuitHdlTest/CombGraph.lean` pins 2 for a handshake
+and 3 for a three-block ring whose dependencies run against source order.
+
+**`Module.check` refuses the three ways a wire stays ⊥**, from a per-block dependency summary in
+`CircuitHdl/CombGraph.lean` -- which output depends on which input, following the block's blocking
+assignments:
+
+- **a loop**, reported as its path (`combinational loop: p -> q -> p`);
+- **a latch**, a wire some path through its block does not assign;
+- **an undriven wire**, read or declared, element by element for an array.
+
+Two further refusals keep the single pass in step with the fixed point rather than keeping a wire
+defined. **A read after a write on some paths only** -- `if c { s = 1; } y = s; s = 2;` -- sees
+the conditional write when `c` is high and the final `s = 2` when it is low; the fixed point
+computes that mixture and no statement order does, so the netlist read 0 where the reference read
+2. And **a memory written outside an `always` block** is refused by the check in the lowering's
+words, since a store persists past the settle that made it.
+
+The sorter and the settle plan read the block the same way the check does, and all three were
+found out of step by review, each with a measured disagreement:
+
+- **Coverage is by what earlier writes assign on every path, together.** `a[0] = 0; a[1] = 1;
+  y = a[i]; a[0] = 2;` read 0 in the reference and 2 compiled, since neither element write
+  covered `a[i]` alone and the read was made to wait for `a[0] = 2`.
+- **An `if` is ordered by what its arms read from outside the arm**, `Stmt.extUses`. Counting an
+  arm's read of its own earlier write made `if c { a = x; y = a; } else { .. }` its own
+  predecessor, accepted by the check and refused as a loop compiled.
+- **The settle plan orders a block after everything it reads**, including a read whose result is
+  overwritten: `y = x / z; y = 0;` still divides. Ordering by final-value dependencies alone made
+  the reference report success or `divideByZero` according to source order.
+
+**`a = b; a[0] = 0; a[1] = 1;` beside `assign b = a;` is refused as a loop, deliberately.** The
+fixed point settles it, because `a = b` reads a ⊥ `b` and is skipped; a single pass cannot, since
+`a = b` precedes the element writes and needs `b`, which needs `a` after them. `copyThenElems` in
+`CircuitHdlTest/CombGraph.lean` pins the refusal.
+
+With those refused, one pass in `Module.settleOrder` reaches the fixed point, which is what the
+compiled evaluator and the lowering each do. They track no ⊥, so this is the claim their agreement
+with `Module.settle` rests on, and both also refuse a non-empty `settleOrder.unresolved` in case the
+sort and the check ever disagree about what a loop is.
+
+Things that cost time or would have:
+
+- **No example design has a cyclic component**, measured over all of them, so every block in every
+  design runs exactly once and every design settles in one pass. The iteration is reached only by
+  the purpose-built tests.
+- **A `reg` a combinational block assigns is a wire** for this purpose, whatever it is declared.
+  `Module.heldNames` takes the declaration only for a `reg` nothing assigns, which keeps its
+  power-up value. Taking the declaration at its word made the hand-built modules in
+  `CircuitHdlTest/SettleOrder.lean` -- `Item.reg` for a combinational signal -- silently untracked.
+- **The mesh had 48 undriven wires per extent-4 instance of three arrays**: the dead stubs for
+  directions that lead to a neighbour, which nothing reads or drives. They would be ⊥, so they are
+  tied off now, and `settleOrder.steps` went 1920 to 2064. The lowered size did not move.
+- **A group of writes can cover a read.** `r[0] = 0; r[1] = 0; r[i] = d;` holds every element, so
+  the dynamic write's hold depends on the earlier writes and not on `r` from outside. Checking one
+  write at a time reported that block as the loop `r[0] -> r[0]`.
+- **A combinational memory write is not a wire.** The dependency summary treats a `store` as
+  holding the memory's other words, which is a self-dependency, so memories are excluded from the
+  loop graph; the lowering refuses such a write on its own account.
+- **An unbound instance input is an undriven wire.** `okElem` in `CircuitHdlTest/Syntax.lean`
+  bound one port of five and now ties the rest off.
+
+**What it costs.** `Module.check` on `mesh 4 13` spends about 140 ms on the three rules, after
+indexing the targets by name in a `NameMap` -- a balanced tree, not the `Std.HashMap` this file
+keeps out of `check`. With list scans it was 1.2 s. Per tick, pinned under `taskset -c 12`, both
+paths bound once:
+
+| design | single pass | fixed point | |
+|---|---|---|---|
+| `shiftFifo 4 8` | 108 us | 119 us | 1.10x |
+| `mesh 2 5` | 18.4 ms | 19.3 ms | 1.05x |
+| `riscvPipelined` | 8.67 ms | 9.21 ms | 1.06x |
+| `mesh 4 13` | 214 ms | 252 ms | 1.18x |
+
+The mesh read 283 ms on a first run and 252 ms on a second, against 215 ms and 214 ms for the
+single pass; quote the pair, not one figure.
+
+Mutations, each run:
+
+- **A skipped statement leaving its targets as they were** falsifies `twiceInCycle` alone, and as a
+  wrong answer rather than an error: the first pass ends with everything defined and the
+  iteration stops with `s = 1`, where 3 is right. The monotonicity check never sees it. Removing
+  the early exit as well makes the settle report `nonMonotone 's'`, which is the evidence that
+  check can fire at all.
+- **Non-strict operators** -- every read counted as defined -- falsifies ten pins across
+  `CombGraph`, `SettleOrder` and `Semantics`.
+- **An `if` contributing no dependency on its condition** falsifies `condLoop`'s check line alone.
+- **`Module.checkComb` accepting everything** falsifies the check pins and the `compile`/`check`
+  verdicts in `CircuitHdlTest/Plan.lean`, and leaves every settle pin standing.
+
 ## Combinational order, and the loop that used to hide in it
 
 `CircuitHdl/SettleOrder.lean` sorts a module's combinational statements into dependency order, and
-**both** `Module.settle` and `Module.toVeir` walk that order rather than source order. Before it
-existed, source order *was* the order, which is right exactly when the designer happened to write
-the datapath front to back. Every design here did, so nothing noticed for a long time.
+the compiled evaluator and `Module.toVeir` walk that order rather than source order.
+`Module.settle` walked it too until it became the fixed point above. Before it existed, source
+order *was* the order, which is right exactly when the designer happened to write the datapath
+front to back. Every design here did, so nothing noticed for a long time.
 
 `mesh` is the first design for which **no source order exists**, and the reason generalises: a
 switch drives `oJ.valid` downstream and reads `oJ.ready` back upstream, so for any two adjacent
 switches each must come before the other. The unit of ordering was the *process*, and a flattened
 instance is one process. Sorting at statement granularity fixes it.
 
-The failure was invisible from inside either semantics, which is the part worth remembering:
+The failure was invisible from inside either semantics, which is the part worth remembering. Under
+the fixed point the first row is a ⊥ and an error, but the lowering's is unchanged:
 
-| | undriven read returns | looks like |
+| | undriven read returned | looks like |
 |---|---|---|
 | `Module.settle` | the **previous** value | works, everything a tick late |
 | `Module.toVeir` | a **constant zero** (`lookupVal`'s fallback) | a disconnected wire |
@@ -597,11 +717,18 @@ earlier one waits for `t`, so without an edge between them the sort runs `s = 1`
 `s = t` land on top. Measured: `y` is 5 without the edges and 1 with them, `unresolved` empty both
 times, and blocking assignment says 1. `lateWrite` in `CircuitHdlTest/SettleOrder.lean`.
 
-One divergence is left and is pinned rather than fixed: a reader *between* two writes waits for
-every driver and so sees the last write rather than the one before it. Fixing that would mean the
-reader's position deciding which value it reads -- and position must **not** decide for a singly
-driven signal, which is the whole reason `reversed` settles in one pass. The two cases want
-opposite things and the single-driver one is the one every design is in.
+**A reader between two writes sees the one before it**, which it did not until the block boundary
+reached the sort. `SettleOrder.of` takes the blocks rather than a flat list, and a read in a block
+with an earlier write covering it binds to the earlier writes and makes every later write in the
+block wait for it -- a write-after-read edge. Any other read waits for every writer and sees the
+final value, which keeps `reversed` a one-pass design. A statement writing what it reads with
+nothing earlier in its block then waits for itself, and is the loop it always was.
+
+Two mutations of that, each measured, falsify `between`'s order pin and its compiled value in
+`CircuitHdlTest/SettleOrder.lean`: making every read wait for every writer again, and keeping the
+binding while dropping the write-after-read edges. The second is visible only because the read
+also waits for a signal driven after the block; without one the lowest-numbered tie-break runs the
+read first by luck. The emitted order of eighteen designs is identical either side of the change.
 
 #### The graph is built once, and the count comes from it
 
@@ -630,14 +757,14 @@ Unpinned, the same `mesh 4 13` figure came out 270 ms once and 2509 ms minutes l
 unchanged binary -- the NUMA swing the benchmarking section describes, met again. Pin the process
 before quoting any of these.
 
-### A genuine loop is reported, not fixed
+### A genuine loop is refused
 
 `SettleOrder.unresolved` names the signals no order could drive before they were read. It is empty
-for every design here except `swapComb`, which is a genuine two-statement cycle -- `a = b; b = a`
-with no clock -- and whose source-order fallback is exactly what Verilog's `always @*` does with
-it, so it is a design that works *through* the report rather than despite it; `CircuitHdlTest/SettleOrder.lean` builds two- and three-statement loops on
-purpose so the field is known to be reachable. `Module.check` does **not** consult it yet, and that
-is deliberate — no design has a loop, so the rule would be added without a case that exercises it.
+for every design here except `swapComb`, which is not a swap: `a = b; b = a` in one block assigns
+`b` its own value. `Module.check` refuses it as `b -> b`, before the sort is consulted, and the
+lowering and the compiled evaluator refuse a non-empty `unresolved` behind that.
+`CircuitHdlTest/SettleOrder.lean` builds two- and three-statement loops, and
+`CircuitHdlTest/CombGraph.lean` loops between blocks and through an `if` condition.
 
 **Two combinational modules facing each other is a loop even when each is obviously fine.** The
 first `meshSwitch` was combinational end to end: `oJ.data` a mux over the input flits, `iK.ready`
@@ -667,6 +794,9 @@ the shape where reading a whole state is cheap; `blur` below is the shape where 
 | `asyncFifo 4 8` | 13 | 0.154 | 0.051 | 3.0x |
 | `mesh 2 5` | 492 | 17.5 | 1.03 | 17x |
 | `mesh 4 13` | 1920 | 272 | 4.50 | 60x |
+
+These were measured when `Module.sim` was a single pass. The fixed point costs it between 1.05x and
+1.18x on top -- see the settling section -- and the mesh now carries 2064 statements, not 1920.
 
 **The gain scales with declarations, not with ticks**, because what it removes is a list walk per
 access: `State.get?` is a `List.lookup` and `State.setCell` a `List.map` over the whole state.
@@ -700,19 +830,17 @@ contrast without the swaps' defects, and `CircuitHdlTest/Semantics.lean` runs ea
 statements reversed. Measured:
 
 - `always`: reversing changes nothing.
-- `always_comb` with no cycle: reversing changes nothing, because `SettleOrder` sorts by
-  dataflow. Settled in source order, bypassing the sort, the reversed `chainComb` gives
-  **exactly `chainSeq`'s trace** -- `b` lags `x` by one tick -- which is what Verilog's textual
-  blocking order would do. That is a real divergence from SystemVerilog, and the one a lint calls
-  read-before-write.
-- `always_comb` around a cycle: reversing `swapComb` changes the answer from `(0, 0)` to `(1, 1)`
-  from `a = 1, b = 0`, because the sort falls back to source order.
+- `always_comb` with no cycle: reversing changes nothing. `b = a` reads the block's own `a` from
+  the previous pass, so the reversed block takes two passes and settles to the same values.
+  Run once in source order, the reversed `chainComb` gives **exactly `chainSeq`'s trace** -- `b`
+  lags `x` by one tick -- which is what Verilog's textual blocking order would do. That is a real
+  divergence from SystemVerilog, and the one a lint calls read-before-write.
+- `always_comb` around a cycle: `swapComb` and its reversal are both refused, and both settle to
+  `undefinedAfterSettle`.
 
-**The lowering and the evaluator disagree on `swapComb`.** The lowering reads `b` before anything
-defines it, takes `lookupVal`'s constant-zero fallback, and emits two constant outputs -- the
-printed IR is pinned in `CircuitHdlTest/Circt.lean`. No loop reaches `Veir.Netlist`. The evaluator
-settles to whatever `b` held. They agree from power-up only because both start at zero. This was
-first written up here as "`Veir.Netlist` refuses the loop", which running it disproved.
+**The lowering and the evaluator used to disagree on `swapComb`**: the lowering read `b` before
+anything defined it and emitted two constant zeros, and the evaluator settled to whatever `b`
+held. Neither runs now.
 
 ### `Sim` carries its own state representation
 
@@ -1245,7 +1373,7 @@ deliberately and `CircuitHdlTest/Mesh.lean` pins the loss, so the consequence ca
 unnoticed. Extents 2, 3 and 4 are exercised; 8 elaborates and is 64 switches, too slow for the
 suite.
 
-`mesh 4 13` is 1920 combinational statements and 320 registers, lowering to 7214
+`mesh 4 13` is 2064 combinational statements and 320 registers, lowering to 7214
 operations -- and **those are pinned**, in the `size` line of the report rather than in prose
 here. They were prose, and drifted by 160 without anything noticing: `flatAddr` accumulated a
 flat address from a zero constant, so every one-dimensional dynamic select carried a redundant
@@ -1439,7 +1567,7 @@ written beside its design agrees with whatever its author assumed twice. And it 
 result that **reduces a `module!` design symbolically** rather than running it, which required
 machinery nothing else here had needed.
 
-### A proof cannot go through `Module.settle`
+### A `simp` proof cannot go through `Module.settle`
 
 `SettleOrder.of` builds a `Std.HashMap` to index statements by the signals they read, and **a
 `Std.HashMap` does not reduce in the kernel at all**. The cause is not the key type: a `Nat`-keyed
@@ -1456,6 +1584,19 @@ over the design's own statements and a **`#guard` pins `m.settleOrder.steps` aga
 `CircuitHdlTest/SelectChain.lean` is one, and it is the check that fires if a design's statements
 stop being in dependency order as written.
 
+**`Module.settle` is a fixed point, so that list is one pass of it**, and the proofs reach it only
+through a second `#guard` beside each pin, `m.settlesAs σ steps`: the fixed point and one pass over
+the list agree. It holds because these designs pass `Module.check`, which is what makes one pass
+reach the fixed point, and it is a test rather than a theorem for the reason the order pin is.
+
+**It compares from two seeds of the wires, all zeros and all ones**, and one is not enough. The
+fixed point reads no wire's incoming value and a single pass reads it wherever the list fails to
+assign, so a missing statement shows only when its result differs from the seed. Measured, with
+each statement deleted in turn: comparing from the power-up state alone missed `ltu` in the ALU and
+eight of the divider's thirteen statements; seeding the divider's registers non-zero still missed
+three. With both seeds every deletion is caught in all three designs -- 16, 13 and 74 statements --
+since no value is both zero and all ones.
+
 The statement list itself is *derived*, not transcribed: `simp only [m, Module.ofItems,
 Item.processes, Item.processes.flushPending, ..]` unfolds a module into the list the surface
 syntax produced. Nothing hand-written stands between the design and the theorems.
@@ -1469,6 +1610,167 @@ state so the hypotheses are known to describe a state that exists.
 `CircuitHdl/Semantics.lean` grew the lemmas this needs: `lookup_setCell_self`/`_ne`,
 `get?_set_self`/`_ne`, `State.Holds` with `setChecked_of_holds`, `Value.ite_mk` and
 `Except.bind_ok`. `Value.atWidth_mk` moved there from `SelectChain.lean` for the same reason.
+
+### The kernel goes through `Module.settle`, over a literal state
+
+`simp` stops at `State.get?` and the kernel does not. Give the state as a **literal list of
+`(name, cell)` pairs with symbolic `BitVec` leaves** and every name comparison and width check in
+`Expr.eval` is between constants, so the kernel evaluates `Module.stepClock` -- fixed point, edge
+and all -- down to `BitVec` terms. `CircuitHdlTest/Riscv/DivTick.lean` proves one tick of
+`riscvDiv` equal to one step of a typed model that way, at every input and register value, in
+about 3 s and kernel-only. Neither the statement list nor a `settlesAs` `#guard` stands between
+that theorem and the design.
+
+Three things make it work, and each is easy to undo:
+
+- **`kernel_rfl`, not `rfl` or `decide`.** `CircuitHdl/KernelRfl.lean` assigns `Eq.refl` and
+  skips the elaborator's `isDefEq`, whose heuristics are what fail or crawl on these goals. A
+  failure then arrives as the kernel's `declaration type mismatch` -- for a goal that is false
+  *and* for one whose reduction stopped, so evaluate both sides at a concrete point before
+  concluding which.
+- **A `mux` chooses between bits, not between `Value`s.** `if c then tv else ⟨tv.width, fb⟩`
+  leaves the result's width behind a symbolic `ite` and every later width check stuck;
+  `⟨tv.width, if c then tv.bits else fb⟩` does not. Reverting it makes the divider's tick a
+  kernel mismatch.
+- **Everything the settle plan is built from reduces.** Four structures did not, each found by
+  bisecting with `kernel_rfl` probes: a `NameMap` or `NameSet` lookup (`Name.quickCmp` compares
+  hashes, and `mixHash` is an opaque extern), `Array.qsort` (well-founded recursion), `while`
+  (`partial`), and `Expr.uses` recursing through `flatMap` (which makes Lean fall back to
+  well-founded recursion). `Name ==`, Tarjan's `sccs`, `Array` folds and `for` over a range all
+  reduce. The cost is the plan for `mesh 4 13`: 7.2 s interpreted against 4.4 s, pinned to one core.
+- **So must everything flattening produced.** `Expr.rename` renamed a `select`'s indices through
+  `idx.map (Expr.rename f)`, which Lean compiles by well-founded recursion, so every expression
+  of a flattened instance was stuck -- 93 of the five-stage core's 127 combinational blocks, and
+  none of the divider's or the FIFO's, which have no instances. `Expr.renameList` makes it
+  structural. A metaprogram listing every `CircuitHdl` constant whose value mentions
+  `WellFounded.fix` found it and nothing else; run one before bisecting by hand.
+- **A dynamic array read keeps a constant width.** `x[rs1]` used to read a `Value` out of the cell
+  and compare its width with the declared one afterwards, which at a symbolic index is a
+  comparison between two unknowns. When every index is too narrow to leave its dimension --
+  `indicesFit`, true of a register file's five-bit index -- `Expr.eval` views the cell at the
+  element width first and indexes that, so the result is `⟨elemW, _⟩` whatever the index is.
+  `CircuitHdl/SelectChain.lean`'s theorems split on the same test.
+
+**A probe that does not elaborate reports a kernel mismatch too.** Indexing a list of `Process`es
+with `[k]!` needs `Inhabited Process`, which does not exist, so the probe's definition became an
+error term and every theorem over it read as a reduction failure -- all of them, which pointed at
+the wrong function. Use `[k]?` and compare against `some`.
+
+The typed model -- `Inputs`, `Regs`, `Wires`, `comb`, `next`, `toState` -- is rendered by
+`scripts/RenderModel.lean`, which spells each operator the way `Expr.eval` reduces it. Nothing
+trusts the renderer: the theorem compares by reduction, so a rendering error fails the build.
+
+**`lake build CircuitHdl.Examples.Riscv.Div` does not rebuild `CircuitHdl.Semantics`**, since an
+example imports `CircuitHdl.Syntax` and never the semantics. A probe run against the design after
+editing the semantics reads the stale olean, and a bisection then points at code already fixed.
+Build `CircuitHdl.Semantics` by name.
+
+### The five-stage core's tick, by the same route
+
+`CircuitHdlTest/Riscv/PipeTick.lean` proves one tick of `riscvPipelined` equal to one step of its
+rendered model -- 3 inputs, 90 registers, 127 wires, three flattened instances -- by `kernel_rfl`,
+kernel-only. It took the two fixes in the list above and nothing else: once every expression
+reduced, the whole `Module.stepClock` did.
+
+**It costs 101.5 s on core 100, twice, against an import floor of 1.1 s**, and that is the
+per-module budget almost exactly. Where it goes, measured by probing each stage of
+`SettlePlan.of` on its own: 75 s to build the plan through `stableOrder`, of which `sccs` is
+25 s. A kernel `Array` is a `List`, so every `get!` and `set!` in Tarjan's and Kahn's loops is
+linear in the block count, and the core has 127 blocks against the divider's 13. The two settles
+of a tick share one plan. **So the next design this size wants a cheaper plan, not a split
+module**: the tick is one declaration and a declaration is serial.
+
+- **The order does not come for free from source order.** Twelve of the core's 220 block edges
+  point backwards, against none in the divider and the shift FIFO, so a fast path for a module
+  already in dependency order would not apply here.
+- Two model mutations -- `pc + 8` for `pc + 4` in `next`, and two register-file entries swapped
+  in the `rf1` read -- each falsify `tick` and leave `initState_eq` standing.
+
+### The core keeps the divider's contract
+
+`CircuitHdlTest/Riscv/PipeDiv.lean` proves `riscvPipelined` meets the parent's side of
+`DivTick.contract`, for every input stream and kernel-only: the unit is idle whenever EX
+advances, so whatever enters EX finds the unit idle; EX is held and `take` low until `done`; and EX/MEM
+latches `DivTick.spec` of the operands the divider was started with, at least sixty-five ticks
+later. **3.2 s on core 100 against a 1.1 s import floor**, because the expensive part --
+reducing a tick of a 127-wire core -- was paid once in `PipeTick` and every lemma here reduces
+`next` or `comb` for one field.
+
+- **The invariant is two clauses, and each is needed for a different reason.** `Owned` says the
+  unit is never busy and holding an answer at once, and that either state implies a valid
+  division in ID/EX. Dropping the first falsifies `owned_step` and `idle_after_advance`. Dropping
+  the second leaves `owned_step` standing -- the first clause is inductive alone -- and
+  falsifies `idle_after_advance` only: a unit busy behind a non-division does not stall EX, so EX
+  advances and leaves the unit busy.
+- **The bridge is three `kernel_rfl` equations**, `next_div`, `done_div` and `y_div`, saying the
+  core's divider registers step as `DivTick.next` of the inputs the core computes. Every
+  argument about the divider then happens in `DivTick`'s eleven-register model rather than the
+  core's ninety.
+- **`regs0` is tied to `initState` by unification**, not restated: `initState_regs0` is
+  `⟨_, initState_eq⟩`, and setting one field of `regs0` to 1 fails to elaborate.
+- Three model mutations, each run: EX not stalling on a pending division (`holdD := memBusy`)
+  falsifies `owned_step`, `holdD_of_pending` and `idle_after_advance`; consuming the answer
+  while EX is held (`divTake := ~memBusy`) falsifies `take_of_hold`; reading `divReq` as the
+  divider's `take` falsifies `next_div`.
+
+What stays open is that `exA` and `exB` are the right register values -- forwarding -- and
+which instruction is in ID/EX, which the next section answers.
+
+### The core decodes what its program holds
+
+`CircuitHdlTest/Riscv/PipeDecode.lean` closes the other half: which instruction is in ID/EX.
+The environment is a synchronous instruction memory -- the word on `instr` is the program's word
+at the address presented a tick earlier -- stated as `Served` over an input stream, and the
+invariant `Fetched` carries the previous address as a ghost. `div_executes` composes the
+invariant with `PipeDiv`: from power-up under the protocol, a division moved into EX is a division
+instruction by the ISA's encoding table, and EX/MEM latches veir's `div`/`divu`/`rem`/`remu` of
+the operands EX presented. **1.96 s on core 100 against a 1.13 s floor**, twice.
+
+- **The specification is written against the ISA's table, not the design's spelling.** The
+  design tests `funct3[2]`; `divOp?` enumerates `funct3` 4 to 7. `isDivBits_iff` is the bridge,
+  and a 3-bit field needs a hand case split: `decide` refuses a goal with the other two fields
+  free, and the `BitVec` constructor carries a proof term `decide` also refuses.
+- **`if_pos`, `if_neg` and their named replacements are all deprecated on this toolchain.**
+  The module carries `ite1`/`ite0`, the literal one-bit cases by `rfl`.
+- **A flush's clear of `fd_held` is invisible to decoding, and the proof says why**: `fd_held`
+  is read only under `fd_valid`, which returns to 1 only on a tick that also clears `fd_held`.
+  The other six controls each falsify one named theorem; the module header lists them.
+
+What stays open is forwarding: `Decoded` provides the register numbers, and the claim that EX's
+operands are the values of `rs1` and `rs2` is a separate invariant over the register file and
+the bypass paths.
+
+### A refinement for all time: the shift FIFO
+
+`CircuitHdlTest/Fifo/ShiftUnbounded.lean` proves `shiftFifo 4 8` refines `AbstractQueueModel`
+along **every** input sequence -- reset, data and both handshakes arbitrary on every tick -- where
+`CircuitHdlTest/Fifo/Shift.lean` checks schedules of a bounded length. Kernel-only, against
+`Module.settle` and `Module.stepClock` themselves, through the abstraction function the bounded
+check uses. It is the first result here about a sequential design that is neither bounded by a
+schedule nor stated about a model of the design.
+
+The structure is a simulation proof over the rendered model, and it is the reusable part:
+`tick` and `settle_eq` by `kernel_rfl`; one `step_ok` saying a tick preserves `count ≤ 4`, moves
+the abstraction as the queue moves and shows the queue's outputs; and an induction over the input
+list that never looks at the design. `step_ok` splits on the three control bits and the five
+reachable counts and closes each of the forty cases by `kernel_rfl` over symbolic data words.
+Serially on core 100 the module reads 3.6 s against an import floor of 1.6 s, measured with a
+file holding its imports alone; the 26.7 s first recorded here was core 12 at 400 MHz.
+
+- **The renderer reaches arrays now**, as one field per element, which is all this needed: a
+  static index renders as a field name and `toState` reassembles the `.mem` cell.
+- **`decide` refuses a goal with free variables even when they are irrelevant.** `Inv (next i r)`
+  depends only on the controls and `count`, but the data words are free in the term, so it is
+  `Nat.le_of_ble_eq_true (by kernel_rfl)`. The elaborator's `rfl` also fails on the observation
+  equation that `kernel_rfl` closes.
+- **The controls are refutations, evaluated in the kernel.** Each mutant in
+  `CircuitHdlTest/Fifo/ShiftDesigns.lean` gets `¬ ∀ is, ..`, from a counterexample of two or three
+  ticks closed by `decide +kernel`. The kernel runs the design's settle concretely for these,
+  which is the plan reduction doing ordinary evaluation.
+- **Pushing before popping is CLEAN**, measured, while three other queue-side mutations fail
+  `step_ok`. The design's flags read the occupancy before the edge, so neither order is ever
+  exercised. The harness's choice of pop-first is invisible to this design and may not be to
+  another.
 
 ### Two costs, each a factor of ten or more
 
@@ -1952,7 +2254,8 @@ registers**. Note that `Module.regs` is the whole declaration table and counts t
 22 here -- so the register count to quote is the `VeirBridge` pin.
 
 The sign fixup, the zero-divisor answers and the sequencer that runs the loop sixty-four times
-are each a wrapper around the recurrence and none of them is proved.
+are each a wrapper around the recurrence, and `CircuitHdlTest/Riscv/DivCorrect.lean` proves
+all three -- see "The divider, end to end" below.
 
 **The cheap half of the machinery for closing the gap is in place and unused**, as
 `riscvSteps` is for the single-cycle core: `divSteps` and `divEdge` are derived from the design
@@ -2015,10 +2318,44 @@ Four things are worth carrying forward from building it:
   `State` through would need `DivOn` preserved at every step.
 - **`norm_num` is Mathlib.** `2 ^ 64 = 2 * 2 ^ 63` goes through `omega`.
 
-What separates `hw_divides` from `riscvDiv` itself is **one lemma**: that a state satisfying
-`DivOn` still satisfies it after a tick, with the registers advanced by `hwStep`. It is not
-proved, three attempts cost about half an hour of elaboration between them, and what came out
-of them is worth more than another attempt would be.
+#### The divider, end to end
+
+`CircuitHdlTest/Riscv/DivCorrect.lean` closes the gap between `hw_divides` and `riscvDiv`.
+`riscvDiv_divides` says that from power-up, with `req` high and the operands held, `done` is
+low on ticks 1 to 64 and high from 65 on with `y` RISC-V's `div`, `divu`, `rem` or `remu` --
+veir's, through `spec_eq_riscv` -- for every operand pair, and that the answer holds while
+`take` is low. Kernel-only.
+
+It went by `CircuitHdlTest/Riscv/DivTick.lean`'s route rather than the one recorded below.
+`tick` hands back the model's next registers as a `toState`, so no invariant on `State` has to
+be re-established after a tick, and the sequencer is five lemmas about `next` --
+`next_start`, `next_busy`, `next_last`, `next_hold` and `final_y` -- with the iterations an
+induction over the model's registers. Serially on core 100 the module reads 4.3 s against an
+import floor of 1.1 s; the 29.4 s first recorded here was core 12 at 400 MHz.
+
+- **The step lemmas want `simp`, not `kernel_rfl`.** `next_start` with the other registers
+  free is a kernel mismatch: `doneR`'s hold arm tests `take &&& 0#1 = 1#1` with `take` free,
+  and `BitVec.and` on a variable does not reduce. `simp [next, comb]` decides it, and leaves
+  `next_busy` one `rfl` short over the restoring multiplexer.
+- **`hw_divides` needed restating as `BitVec` division** before the sign fixup could use it:
+  `BitVec.sdiv_eq` and `BitVec.srem_eq` are stated over `/` and `%`, so `hw_div` and `hw_mod`
+  are conditional rewrites over a non-zero divisor, and `simp` discharges the side condition at
+  `±b` from `b ≠ 0`.
+- **Each `DivBug` falsifies a different lemma**, measured by rendering `riscvDivBent` per bug
+  and re-running the proof: `noRemSign` and `noZero` fail `final_y`, `strictCmp` and `invBit`
+  fail `next_busy` and `next_last`, `shortCount` fails `next_start`. `riscvDivBent .ok` through
+  the same harness proves everything.
+
+**`contract` is what a core can rely on**, and `riscvDiv_divides` is not: the latter holds the
+inputs still for sixty-five ticks, where a pipeline goes on presenting whatever reaches EX. Over
+an arbitrary list of input vectors with `rst` low, only the starting vector reaches the answer;
+`done` rises after sixty-four further ticks and holds, with `y = spec i0`, until `take`. The
+inductions are over the list (`runL_mid`, `runL_busy`, `runL_hold`), and `comb_y` -- `y` reads
+registers alone -- is what lets the answer be stated whatever the current inputs are.
+
+The account below is of the first route, over `DivOn`, which stopped one lemma short: that a
+state satisfying `DivOn` still satisfies it after a tick, with the registers advanced by
+`hwStep`. Three attempts cost about half an hour of elaboration between them.
 
 **Reducing a tick as settle-edge-settle exceeds 4,000,000 heartbeats.** A settle writes only
 wires, and `DivOn` wants *values* for registers but only *widths* for wires, so it already

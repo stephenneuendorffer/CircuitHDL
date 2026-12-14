@@ -122,18 +122,46 @@ coincide, and `eval_select_out_of_range` below handles the rest.
 Everything else about `select` follows from this and the `elem` lemmas, which is why the chain
 proof below never unfolds `select` again. -/
 theorem eval_select_eq_elem {σ : State} {a : Name} {elemW count : Nat} {addr : Expr} {av : Value}
-    (haddr : Expr.eval σ addr = .ok av) (hlt : av.toNat < count) :
+    (haddr : Expr.eval σ addr = .ok av) (hlt : av.toNat < count)
+    (hfit : indicesFit [count] [av.width] = false) :
     Expr.eval σ (.select a elemW [count] [addr])
       = Expr.eval σ (.elem a elemW [count] [av.toNat]) := by
-  simp only [Expr.eval, Expr.evalIndices, haddr, Except.bind_ok, pure_bind, dynOffset,
-    dynOffset.go, rowMajorStrides, hlt, if_pos, List.prod_nil, Nat.mul_one, Nat.add_zero,
-    rowMajorOffset_singleton, List.headD, List.head?]
+  simp only [Expr.eval, Expr.evalIndexValues, haddr, Except.bind_ok, pure_bind, List.map,
+    hfit, Bool.false_eq_true, ite_false, dynOffset, dynOffset.go, rowMajorStrides, hlt, ite_eq_left,
+    List.prod_nil, Nat.mul_one, Nat.add_zero, rowMajorOffset_singleton, List.headD]
 
+/-- Viewing every word of an array at the width all of them have succeeds, and the word at each
+index is the bits of the value there. -/
+theorem getMemAt_go_eq {x : Name} {elemW : Nat} : ∀ (ws : List Value),
+    (∀ v ∈ ws, v.width = elemW) →
+    ∃ bs, State.getMemAt?.go x elemW ws = .ok bs ∧ bs.length = ws.length ∧
+      ∀ i (h1 : i < bs.length) (h2 : i < ws.length), (⟨elemW, bs[i]⟩ : Value) = ws[i]
+  | [], _ => ⟨[], rfl, rfl, fun _ h1 _ => absurd h1 (by simp)⟩
+  | ⟨vw, vb⟩ :: vs, hw => by
+      have hv : vw = elemW := hw ⟨vw, vb⟩ (by simp)
+      subst hv
+      obtain ⟨bs, hbs, hlen, hget⟩ := getMemAt_go_eq (x := x) vs (fun v hv => hw v (by simp [hv]))
+      refine ⟨vb :: bs, ?_, by simp [hlen], fun i h1 h2 => ?_⟩
+      · simp only [State.getMemAt?.go, Value.atWidth_mk, hbs, Except.bind_ok]; rfl
+      · cases i with
+        | zero => rfl
+        | succ i => exact hget i (by simpa using h1) (by simpa using h2)
+
+/-- **A dynamic read at an in-range address is the element at that index**, by either path: an
+index whose width confines it takes the bits of every word and picks one, and any other reaches
+the same `getMem?` and width check `elem` does. -/
 theorem eval_select_eq {σ : State} {a : Name} {ws : List Value} {elemW count : Nat} {addr : Expr}
     {av : Value} (h : σ.HoldsArray a ws elemW) (haddr : Expr.eval σ addr = .ok av)
     (hc : count = ws.length) (hi : av.toNat < ws.length) :
     Expr.eval σ (.select a elemW [count] [addr]) = .ok ws[av.toNat] := by
-  rw [eval_select_eq_elem haddr (by omega), eval_elem_eq h hi]
+  cases hfit : indicesFit [count] [av.width] with
+  | false => rw [eval_select_eq_elem haddr (by omega) hfit, eval_elem_eq h hi]
+  | true =>
+      obtain ⟨bs, hbs, hlen, hget⟩ := getMemAt_go_eq (x := a) ws h.widths
+      simp only [Expr.eval, Expr.evalIndexValues, haddr, Except.bind_ok, pure_bind, List.map,
+        hfit, ite_true, State.getMemAt?, h.cell, hbs, rowMajorOffset_singleton]
+      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by omega), Option.getD_some]
+      exact congrArg Except.ok (hget _ (by omega) hi)
 
 /-- Out of range, the *dimension* is what refuses -- before `getMem?` is ever reached. With the
 shape agreeing with the cell the two bounds are the same number, so the reported error is the one
@@ -144,8 +172,11 @@ theorem eval_select_out_of_range {σ : State} {a : Name} {ws : List Value} {elem
     Expr.eval σ (.select a elemW [count] [addr])
       = .error (.indexOutOfRange a av.toNat ws.length) := by
   subst hc
-  simp only [Expr.eval, Expr.evalIndices, haddr, Except.bind_ok, pure_bind, dynOffset,
-    dynOffset.go]
+  have hlt : av.toNat < 2 ^ av.width := av.bits.isLt
+  have hfit : indicesFit [ws.length] [av.width] = false := by
+    simp only [indicesFit, Bool.and_true, decide_eq_false_iff_not]; omega
+  simp only [Expr.eval, Expr.evalIndexValues, haddr, Except.bind_ok, pure_bind, List.map,
+    hfit, Bool.false_eq_true, ite_false, dynOffset, dynOffset.go]
   rw [if_neg (Nat.not_lt.mpr hi)]
   rfl
 
@@ -161,6 +192,7 @@ theorem eval_mux_eq {σ : State} {c t f : Expr} {b : BitVec 1} {tv fv : Value}
   simp only at hw
   subst hw
   simp only [Expr.eval, hc, ht, hf, Except.bind_ok, Value.atWidth_mk]
+  split <;> rfl
 
 /-- The address comparison one arm tests, as a decision about the address's value.
 

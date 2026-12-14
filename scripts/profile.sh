@@ -59,6 +59,25 @@ if ! lake build CircuitHdl:shared CircuitHdlTest:shared >/dev/null 2>&1; then
   echo "warning: could not refresh the shared objects; timings may run stale compiled code" >&2
 fi
 
+# **Check the clock of the core the timing is pinned to.** On 2026-12-13 every core of this host's
+# socket 0 ran at 400 MHz under load against 3.7 GHz on socket 1, and a kernel-heavy module read
+# 640 s there against 102 s on socket 1 -- a plausible number, merely six times too large, and on
+# `taskset -c 12`, the core this repository used to recommend. Spin the pinned core for a second
+# and warn when it runs below half its rated clock. Only a single-core affinity is checked: an
+# unpinned run can land anywhere, which is its own reason not to quote one.
+cpus=$(awk '/^Cpus_allowed_list/ {print $2}' /proc/self/status)
+freq=/sys/devices/system/cpu/cpu$cpus/cpufreq
+if [[ "$cpus" =~ ^[0-9]+$ ]] && [ -r "$freq/scaling_cur_freq" ]; then
+  sh -c 'while :; do :; done' & spin=$!
+  sleep 1
+  cur=$(cat "$freq/scaling_cur_freq"); max=$(cat "$freq/cpuinfo_max_freq")
+  kill "$spin"; wait "$spin" 2>/dev/null || true
+  if [ $((cur * 2)) -lt "$max" ]; then
+    echo "warning: cpu$cpus runs at $((cur / 1000)) MHz under load against a rated" \
+         "$((max / 1000)) MHz; timings from it are inflated" >&2
+  fi
+fi
+
 LEAN_PATH="$(lake env printenv LEAN_PATH)"
 export LEAN_PATH
 LEAN="$(lake env which lean)"

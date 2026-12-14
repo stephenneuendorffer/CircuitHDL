@@ -805,12 +805,21 @@ output but both of which are part of what "this module is well formed" means.
 
 The combinational statements are compiled in `Module.settleOrder`, so the dependency order is
 decided once here. That is not where the saving is -- rebuilding the schedule is free, measured --
-but there is no reason to rebuild what is already in hand. -/
+but there is no reason to rebuild what is already in hand.
+
+A plan is one pass in that order and tracks no ⊥, so it computes `Module.settle`'s fixed point
+only where one pass reaches it. `Module.checkComb` is what guarantees that, and an order the sort
+could not complete is refused as well, in case the two ever disagree about what a loop is. -/
 def Module.compile (m : Module) : Except CheckError Plan := do
   let ctx ← m.ctx?
   let l := Layout.of m
   m.insts.forM (InstInfo.check ctx)
-  let comb ← Stmt.compileList ctx l m.settleOrder.steps
+  m.checkDrivers
+  m.checkKinds
+  m.checkComb
+  let order := m.settleOrder
+  if !order.unresolved.isEmpty then throw (.combinationalLoop order.unresolved)
+  let comb ← Stmt.compileList ctx l order.steps
   let seqs ← (m.body.filter Process.isSequential).mapM fun p => do
     p.sensitivity.forM (Event.check ctx)
     let body ← Stmt.compileList ctx l p.body

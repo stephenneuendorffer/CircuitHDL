@@ -17,13 +17,14 @@ worth exactly as much as this file: nothing derives `DivModel.step` from the des
 are written to agree, and the check below is what notices when they stop. That is
 `CircuitHdl/SelectChain.lean`'s arrangement, and the gap it leaves is the same one.
 
-### What would close it
+### What closes it
 
-One step of the design equal to one `DivModel.step`, and then induction over the sixty-five
-ticks. The machinery exists: `Module.settle` cannot be reduced in the kernel -- `SettleOrder.of`
-builds a `Std.HashMap` and `USize.size` is stuck on an `opaque` -- so a theorem reduces
-`Stmt.execBlockingList` over the design's own statements with a `#guard` pinning
-`settleOrder.steps`, exactly as `CircuitHdlTest/Riscv/Alu.lean` does today.
+`CircuitHdlTest/Riscv/DivCorrect.lean` does, and the paragraphs below are kept as the record of
+the route it did not take. What it needed was one step of the design equal to one
+`DivModel.step`, and then induction over the sixty-five ticks. This file reduces `Stmt.execBlockingList` over the design's own statements with `simp`,
+with a `#guard` pinning `settleOrder.steps`, exactly as `CircuitHdlTest/Riscv/Alu.lean` does.
+`CircuitHdlTest/Riscv/DivTick.lean` reduces `Module.stepClock` itself in the kernel instead, over
+a literal state, and is the shorter route to the step.
 
 **The divider is the one design here where that looks affordable.** `AGENTS.md` calls an
 induction over `Sim.stepClock` implausible, and the reason it gives is scale -- "settle-edge-
@@ -32,9 +33,9 @@ and eleven registers** -- the register count is pinned in `CircuitHdlTest/Riscv/
 `Module.regs` is the whole declaration table and holds the wires too -- so the step case is a
 fraction of what the ALU already reduces.
 
-Three further pieces would remain after that: the sign fixup, the zero-divisor answers, and
-that the sequencer runs the loop exactly sixty-four times and then holds. Each is a wrapper
-around the recurrence rather than part of it.
+Three further pieces remained after that: the sign fixup, the zero-divisor answers, and that
+the sequencer runs the loop exactly sixty-four times and then holds. `DivCorrect.lean` proves
+all three.
 
 ### What the vectors are chosen for
 
@@ -117,6 +118,17 @@ def divEdge : List Stmt :=
 -- reduce `Stmt.execBlockingList` over `divSteps` rather than through `Module.settle` -- which
 -- is stuck in the kernel on the `Std.HashMap` in `SettleOrder.of`.
 #guard toString (repr riscvDiv.settleOrder.steps) = toString (repr divSteps)
+
+-- The list is what a theorem reduces; `Module.settle` is what the design *means* -- every wire ⊥
+-- when a settle starts, the blocks run to a fixed point. `Module.settlesAs` checks the two agree
+-- under arbitrary inputs, from two seeds of the wires so that a statement missing from the list
+-- is visible whatever it computes, and `Module.check` is what makes one pass in dependency order
+-- reach the fixed point in general. Without this the theorems would be about a list and not about
+-- the design.
+#guard
+  let σ := riscvDiv.initState.apply [(`req, .sig (Value.ofNat 1 1)), (`sgn, .sig (Value.ofNat 1 1)),
+    (`a, .sig (Value.ofNat 64 1000)), (`b, .sig (Value.ofNat 64 7))]
+  riscvDiv.settlesAs σ divSteps
 #guard divSteps.length = 13
 #guard divEdge.length = 11
 
@@ -413,9 +425,10 @@ trick.** Threading `State` through sixty-four ticks needs a lemma saying the pos
 satisfies `DivOn` again -- and `divOn_initState`'s note records what that costs. Lifting the
 recurrence out first leaves the `State` reasoning at one tick, where it is already done.
 
-So what separates this from `riscvDiv` itself is now **one named lemma**: that a state
-satisfying `DivOn` still satisfies it after a tick, with the registers advanced by `hwStep`.
-Everything either side of that is proved.
+What separated this from `riscvDiv` itself, on this route, was **one named lemma**: that a
+state satisfying `DivOn` still satisfies it after a tick, with the registers advanced by
+`hwStep`. `CircuitHdlTest/Riscv/DivCorrect.lean` goes around it, through
+`CircuitHdlTest/Riscv/DivTick.lean`, and uses `hw_divides` unchanged.
 
 ### What that lemma costs, measured rather than guessed
 

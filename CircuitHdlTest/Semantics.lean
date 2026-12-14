@@ -176,12 +176,13 @@ private def counterTrace (stimulus : List State) : Option (List Nat) :=
 
 The headline test for the semantics, on the pair from `CircuitHdl.Examples.Swap`. In a
 clocked block both right-hand sides are read from the state at the edge, so these two statements
-swap. The same statements in a combinational block do not -- that contrast is what pins the
-semantics down.
+swap. The same statements in a combinational block do not swap anything: `a = b` lands first, so
+`b = a` reads the new `a` and assigns `b` its own value. That is a wire depending on itself, which
+`Module.check` refuses and a settle leaves ⊥.
 -/
 
 #guard (Module.check swapSeq).isOk
-#guard (Module.check swapComb).isOk
+#guard !(Module.check swapComb).isOk
 
 private def start : State :=
   swapSeq.initState.apply [(`a, Value.ofNat 1 1), (`b, Value.ofNat 1 0)]
@@ -192,8 +193,11 @@ private def readAB (r : Except EvalError State) : Option (Nat × Nat) :=
 -- Sequential: a and b exchange values.
 #guard readAB (swapSeq.step start []) = some (0, 1)
 
--- Combinational: `a = b` lands first, so the second statement reads the *new* a. Both end up 0.
-#guard readAB (swapComb.settle start) = some (0, 0)
+-- Combinational: `b` depends on itself, so it has no value at the fixed point, and nor does `a`,
+-- which is computed from it. The registers `start` loaded are irrelevant: a wire starts every
+-- settle at ⊥ rather than at whatever it held.
+#guard (match swapComb.settle start with
+  | .error (.undefinedAfterSettle xs) => xs == [.sig `a, .sig `b] | _ => false)
 
 /-! ### Order within a block
 
@@ -206,11 +210,13 @@ Each design is also run with its two statements **written the other way round**.
 question the two kinds of block answer differently, and it has three answers here, not two:
 
 - clocked, order cannot matter -- every right-hand side reads the state at the edge;
-- blocking with no cycle, order does not matter *in this language*, because
-  `CircuitHdl.SettleOrder` sorts a block's statements by what they read. Verilog runs them as
-  written, and `sourceOrder` below shows what that would give;
-- blocking around a cycle, order decides the answer, because the sort has nothing to go on and
-  falls back to source order.
+- blocking with no cycle, order does not matter *in this language*. A read before the block
+  writes the signal sees the block's own value from the previous pass of the same settle, so
+  `chainCombRev` takes two passes where `chainComb` takes one and settles to the same values.
+  Verilog runs the statements once as written, and `sourceOrder` below shows what that would
+  give;
+- blocking around a cycle has no answer in either order: each swap makes one signal depend on
+  itself, and both are refused.
 -/
 
 private def chainSeqRev : Module := module! chainSeqRev (clk : 1, x : 1) -> (a : 1, b : 1) {
@@ -261,8 +267,9 @@ chainCombRev    [(1, 1), (0, 0), (1, 1), (1, 1)]
   as written    [(1, 0), (0, 1), (1, 0), (1, 1)]
 swapSeq         (some (0, 1))
 swapSeqRev      (some (0, 1))
-swapComb        (some (0, 0))
-swapCombRev     (some (1, 1))
+swapComb        no value for 'a', 'b' after the combinational logic settled
+swapCombRev     no value for 'b', 'a' after the combinational logic settled
+passes          chainComb [] chainCombRev [2]
 loops           chainComb [] chainCombRev [] swapComb [b, a] swapCombRev [a, b]
 -/
 #guard_msgs in #eval do
@@ -275,8 +282,13 @@ loops           chainComb [] chainCombRev [] swapComb [b, a] swapCombRev [a, b]
   -- The swaps cannot be loaded through an input, so these start from `start` as above.
   IO.println s!"swapSeq         {readAB (swapSeq.step start [])}"
   IO.println s!"swapSeqRev      {readAB (swapSeqRev.step start [])}"
-  IO.println s!"swapComb        {readAB (swapComb.settle start)}"
-  IO.println s!"swapCombRev     {readAB (swapCombRev.settle start)}"
+  let settled (r : Except EvalError State) := match r with
+    | .ok _ => s!"{readAB r}" | .error e => e.render
+  IO.println s!"swapComb        {settled (swapComb.settle start)}"
+  IO.println s!"swapCombRev     {settled (swapCombRev.settle start)}"
+  let passes (m : Module) := (m.settlePasses (m.initState.apply [(`x, Value.ofNat 1 1)])).toOption
+  IO.println s!"passes          chainComb {(passes chainComb).getD []} \
+    chainCombRev {(passes chainCombRev).getD []}"
   let loops (m : Module) := m.settleOrder.unresolved.map (fun (s : Signal) => s.name)
   IO.println s!"loops           chainComb {loops chainComb} chainCombRev {loops chainCombRev} \
     swapComb {loops swapComb} swapCombRev {loops swapCombRev}"

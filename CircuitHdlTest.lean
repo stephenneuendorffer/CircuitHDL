@@ -11,6 +11,7 @@ import CircuitHdlTest.Semantics
 import CircuitHdlTest.Plan
 import CircuitHdlTest.Clocks
 import CircuitHdlTest.SettleOrder
+import CircuitHdlTest.CombGraph
 import CircuitHdlTest.Fifo.AsyncDesigns
 import CircuitHdlTest.Fifo.Async
 import CircuitHdlTest.Fifo.AsyncRefinement
@@ -20,6 +21,7 @@ import CircuitHdlTest.FifoHarness
 import CircuitHdlTest.Fifo.ShiftDesigns
 import CircuitHdlTest.Fifo.Shift
 import CircuitHdlTest.Fifo.ShiftNetlist
+import CircuitHdlTest.Fifo.ShiftUnbounded
 import CircuitHdlTest.Fifo.Pipe
 import CircuitHdlTest.Fifo.Imported
 import CircuitHdlTest.Fifo.Firrtl
@@ -36,6 +38,11 @@ import CircuitHdlTest.Riscv.Alu
 import CircuitHdlTest.Riscv.Model
 import CircuitHdlTest.Riscv.Div
 import CircuitHdlTest.Riscv.DivModel
+import CircuitHdlTest.Riscv.DivTick
+import CircuitHdlTest.Riscv.DivCorrect
+import CircuitHdlTest.Riscv.PipeTick
+import CircuitHdlTest.Riscv.PipeDiv
+import CircuitHdlTest.Riscv.PipeDecode
 import CircuitHdlTest.Riscv.Programs
 import CircuitHdlTest.Riscv.Hazard
 import CircuitHdlTest.Riscv.Pipelined
@@ -86,6 +93,8 @@ pins the width-error messages, and `#guard` forces evaluation of the simulations
                                 tick where `valid` is asserted rather than only at a transfer
 - `CircuitHdlTest.Fifo.Shift` -- the shift-register FIFO: that it carries traffic, and that it
                                 refines the same two models by entirely different means
+- `CircuitHdlTest.Fifo.ShiftUnbounded` -- `shiftFifo 4 8` refining the contents model along every
+                                input sequence, by the kernel, through a typed model of one tick
 - `CircuitHdlTest.Fifo.Pipe`  -- the pipeline FIFO: a valid bit per stage, so the queue is not a
                                 dense prefix and the gaps between words are permanent
 - `CircuitHdlTest.Fifo.Imported` -- driving a `hw.module` this package did not build: the
@@ -137,6 +146,21 @@ pins the width-error messages, and `#guard` forces evaluation of the simulations
 - `CircuitHdlTest.Riscv.Div` -- the radix-2 divider against `Veir.Data.RISCV`'s four division
                                 functions, over the corners a program cannot reach and a
                                 pseudo-random sweep, plus five one-site mutations of it
+- `CircuitHdlTest.Riscv.DivTick` -- one clock tick of the divider proved equal, by the kernel,
+                                to one step of a typed `BitVec` model rendered from it, at every
+                                input and register value
+- `CircuitHdlTest.Riscv.DivCorrect` -- the divider computing RISC-V's four division operations
+                                for every operand pair, sixty-five ticks after a request, by the
+                                kernel; and the contract a core relies on, with every input but
+                                the starting one free
+- `CircuitHdlTest.Riscv.PipeTick` -- one clock tick of the five-stage core proved equal, by the
+                                kernel, to one step of a typed `BitVec` model rendered from it
+- `CircuitHdlTest.Riscv.PipeDiv` -- the five-stage core meeting the divider's contract: idle
+                                when a division enters EX, EX held until the answer, the answer
+                                latched into EX/MEM, for every input stream, by the kernel
+- `CircuitHdlTest.Riscv.PipeDecode` -- the five-stage core decoding what a synchronous
+                                instruction memory holds, and a fetched division retiring that
+                                instruction's result, by the kernel
 - `CircuitHdlTest.Riscv.Hazard` -- the pipeline's hazard policy over every case it can
                                 distinguish, and the bent twins each control is built from
 - `CircuitHdlTest.Riscv.Pipelined` -- the five-stage core compared at *retirement* rather than

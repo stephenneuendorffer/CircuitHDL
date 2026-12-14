@@ -51,13 +51,12 @@ dividend, `a % 2 ^ 0` is zero, and `num` is the quotient.
 
 `CircuitHdl/SelectChain.lean`'s register, and the same caveat applies with the same force:
 nothing here derives `DivModel.step` from `riscvDiv`. The two are written to agree and
-`CircuitHdlTest/Riscv/DivModel.lean` is what notices when they stop. Deriving it is the open
-half -- see that file's header for what it would take and why the divider is the one design in
-the package where it looks tractable.
+`CircuitHdlTest/Riscv/DivModel.lean` is what notices when they stop.
 
-**The arithmetic alone is proved.** The sign fixup, the zero-divisor answers and the sequencer
-that runs the loop exactly sixty-four times are not; each is a wrapper around this recurrence
-and is checked by running it.
+**The arithmetic alone is proved here.** The sign fixup, the zero-divisor answers and the
+sequencer that runs the loop exactly sixty-four times are wrappers around this recurrence, and
+`CircuitHdlTest/Riscv/DivCorrect.lean` proves them, together with the recurrence, of `riscvDiv`
+itself.
 
 ### Without Mathlib
 

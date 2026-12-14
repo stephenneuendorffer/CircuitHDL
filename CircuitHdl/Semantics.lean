@@ -26,8 +26,13 @@ This is where the `ProcKind` split in the AST becomes semantically real:
   `if` condition -- is evaluated against the state as it was at the clock edge, and all updates land
   together at the end.
 
-So `assign a = b; assign b = a;` swaps `a` and `b` inside `always @posedge(clk)`, but leaves both
-holding `b`'s old value in a combinational block.
+So `a = b; b = a;` swaps `a` and `b` inside `always @posedge(clk)`, and in `always_comb` assigns
+`b` its own value -- a loop, which `Module.check` refuses.
+
+### Settling
+
+A combinational block is not run once in a fixed order. Every wire is ⊥ when a settle starts and
+the blocks run to a least fixed point; see the section on settling below.
 -/
 
 namespace CircuitHdl
@@ -116,6 +121,17 @@ def getMem? (σ : State) (x : Name) (i : Nat) : Except EvalError Value :=
   | some (.sig _) => .error (.check (.notAMemory x))
   | none => .error (.check (.unboundMem x))
 
+/-- Every word of an array viewed at width `w`, for a read whose index cannot leave it. -/
+def getMemAt? (σ : State) (x : Name) (w : Nat) : Except EvalError (List (BitVec w)) :=
+  match σ.lookup x with
+  | some (.mem ws) => go ws
+  | some (.sig _) => .error (.check (.notAMemory x))
+  | none => .error (.check (.unboundMem x))
+where
+  go : List Value → Except EvalError (List (BitVec w))
+    | [] => .ok []
+    | v :: vs => do return (← v.atWidth w s!"element of array '{x}'") :: (← go vs)
+
 /-- Write one word of a memory, leaving the rest alone. -/
 def setMem (σ : State) (x : Name) (i : Nat) (v : Value) : Except EvalError State :=
   match σ.lookup x with
@@ -153,12 +169,16 @@ has to say what the statements after an assignment read. `CircuitHdl.SelectChain
 this -- it reasons about a single `Expr.eval` -- and these lemmas are what take the same style of
 proof from one expression to a whole process.
 
-**They are the only way in.** A state cannot be given concretely instead: `State.get?` is a
-`List.lookup` whose `BEq Name` lands in a `match` scrutinee, and `simp` will not evaluate one
-there, which is the blocker `AGENTS.md` already records for `Module.check`. Nor can the proof
-reach the statements through `Module.settle`, since `SettleOrder.of` builds a `Std.HashMap`, which
-does not reduce in the kernel at all -- see `AGENTS.md` for why. What is left is an abstract `σ`
-carrying hypotheses, exactly as `State.HoldsArray` does one module over. -/
+**They are the way in for `simp`.** `State.get?` is a `List.lookup` whose `BEq Name` lands in
+a `match` scrutinee, and `simp` will not evaluate one there, which is the blocker `AGENTS.md`
+already records for `Module.check`. A `simp` proof therefore reduces the statement list against
+an abstract `σ` carrying hypotheses, exactly as `State.HoldsArray` does one module over, and a
+`#guard` beside it checks the list against `Module.settle`.
+
+The kernel has the evaluation `simp` lacks. Over a state given as a literal list with symbolic
+`BitVec` leaves it reduces `Module.settle` and `Module.stepClock` themselves, by `kernel_rfl`;
+`CircuitHdlTest/Riscv/DivTick.lean` is the instance. `Module.settleOrder` remains out of reach,
+since `SettleOrder.of` builds a `Std.HashMap` -- see `AGENTS.md` for why. -/
 
 /-- Everything here is `do` notation over `Except`, so a successful step has to get out of the
 way before the next one is visible. -/
@@ -378,6 +398,13 @@ where
         else if dims.length = 1 then .error (.indexOutOfRange a i d)
         else .error (.dimOutOfRange a k i d)
 
+/-- Whether each index's width confines it to its dimension, so that no value it can hold is out
+of range: a five-bit index into thirty-two registers. Decided on widths alone. -/
+def indicesFit : List Nat → List Nat → Bool
+  | [], [] => true
+  | d :: ds, w :: ws => decide (2 ^ w ≤ d) && indicesFit ds ws
+  | _, _ => false
+
 /-- View both operands of a binary operation at width `w`.
 
 Public, unlike the other helpers here, because a proof about `.bin` or `.cmp` has to unfold it --
@@ -421,7 +448,10 @@ def Expr.eval (σ : State) : Expr → Except EvalError Value
       let tv ← Expr.eval σ t
       let fv ← Expr.eval σ f
       let fb ← fv.atWidth tv.width "mux branches"
-      .ok (if cb = 1#1 then tv else ⟨tv.width, fb⟩)
+      -- The choice is between the bits, beneath a width fixed by `tv`. Choosing between two
+      -- `Value`s leaves the width of the result behind an `ite` on a symbolic condition, where
+      -- every later width check stops the kernel.
+      .ok ⟨tv.width, if cb = 1#1 then tv.bits else fb⟩
   | .concat a b => do
       let av ← Expr.eval σ a
       let bv ← Expr.eval σ b
@@ -441,12 +471,22 @@ def Expr.eval (σ : State) : Expr → Except EvalError Value
       else .error (.check (.widthMismatch s!"element of array '{a}'" elemW v.width))
   -- An index past the end is an error here and element 0 in the netlist, where the mux chain has
   -- nowhere to put one. `CircuitHdlTest/Circt.lean` pins the divergence.
+  --
+  -- An index whose width confines it to the array needs no range check, and takes a path where
+  -- every element is viewed at `elemW` first and the word chosen among the bits. That keeps the
+  -- result's width a constant when the index is symbolic, which is what lets the kernel reduce a
+  -- register-file read: the other path's range check and list lookup are both stuck on a
+  -- symbolic offset. Both paths answer alike on any array whose elements all have width `elemW`.
   | .select a elemW ds idx => do
-      let vs ← Expr.evalIndices σ idx
-      let off ← dynOffset a ds vs
-      let v ← σ.getMem? a off
-      if v.width = elemW then .ok v
-      else .error (.check (.widthMismatch s!"element of array '{a}'" elemW v.width))
+      let vs ← Expr.evalIndexValues σ idx
+      if indicesFit ds (vs.map Value.width) then
+        let bs ← σ.getMemAt? a elemW
+        .ok ⟨elemW, bs.getD (rowMajorOffset ds (vs.map Value.toNat)) 0⟩
+      else
+        let off ← dynOffset a ds (vs.map Value.toNat)
+        let v ← σ.getMem? a off
+        if v.width = elemW then .ok v
+        else .error (.check (.widthMismatch s!"element of array '{a}'" elemW v.width))
 
 /-- A dynamic access's indices, as numbers, left to right.
 
@@ -456,6 +496,11 @@ same shape and the same reason as `Expr.widthList?`. -/
 def Expr.evalIndices (σ : State) : List Expr → Except EvalError (List Nat)
   | [] => .ok []
   | e :: es => do return (← Expr.eval σ e).toNat :: (← Expr.evalIndices σ es)
+
+/-- `Expr.evalIndices` keeping the values, whose widths `indicesFit` reads. -/
+def Expr.evalIndexValues (σ : State) : List Expr → Except EvalError (List Value)
+  | [] => .ok []
+  | e :: es => do return (← Expr.eval σ e) :: (← Expr.evalIndexValues σ es)
 
 end
 
@@ -656,31 +701,372 @@ def checkDriven (drivable : List Name) (inputs : State) : Except EvalError Unit 
   | some (x, _) => .error (.notAnInput x)
   | none => .ok ()
 
-/-- Settle against an order that has already been computed.
+/-- One pass over a statement order computed in advance, with no ⊥.
 
-The order is a property of the *module*, so a simulator that settles thousands of times should
-sort once rather than once per settle. `Module.settle` takes the module and therefore cannot: it
-calls `Module.settleOrder`, which runs the whole dependency sort, and `step` and `stepClock` each
-settle twice. That is the right shape for a one-shot `#guard` and the wrong one for a schedule
-family, where the same module is settled tens of thousands of times and the answer never changes.
-
-`Module.sim` is where the hoisting happens, and the testbenches drive a `Sim`. -/
+This is **not** the settle. It is what the compiled evaluator in `CircuitHdl.Plan` and the
+lowering in `CircuitHdl.Circt` do: run every combinational statement once, in
+`Module.settleOrder`. On a module `Module.check` accepts the two agree -- with every wire driven,
+assigned on every path and free of loops, one pass in dependency order reaches the fixed point
+`Module.settle` computes -- and the `simp` proofs reduce this rather than the fixed point. -/
 def Module.settleWith (order : SettleOrder) (σ : State) : Except EvalError State :=
   Stmt.execBlockingList σ order.steps
 
-/-- Run the combinational logic to a settled state.
+/-! ### Settling: a least fixed point over the combinational blocks
 
-One pass, over `Module.settleOrder` rather than over the processes in source order. The pass is
-single because the schedule is in dependency order, not the other way round: before
-`CircuitHdl.SettleOrder` existed this walked the processes as written, which is the same thing
-whenever source order happens to be a dependency order and silently reads stale values when it is
-not. Every design here except the mesh was in that happy case, which is why the difference went
-unnoticed for so long.
+At the start of a settle every wire is ⊥. The combinational blocks -- an `always_comb` block, a
+loose `assign`, an instance connection -- run repeatedly until their outputs stop changing, each
+as a unit with blocking assignment inside. The lattice is flat, ⊥ below every value, and every
+operator is **strict**: a statement reading a ⊥ makes its targets ⊥, and an `if` on a ⊥ condition
+makes everything either arm assigns ⊥. So a value once computed in a settle never changes, and the
+fixed point is reached in at most one pass per wire. A wire still ⊥ at the fixed point is an
+error.
 
-The flattening is free: a combinational process has no sensitivity list and blocking assignment
-makes statement order the only thing the boundary expressed. -/
+Two blocks may read each other's outputs -- a handshake drives `valid` one way and `ready` the
+other -- and that is why the iteration exists: the first pass defines what one block can compute
+from the other's registers, the second what depends on that. What cannot converge is a wire
+depending on itself, which stays ⊥.
+
+**The order is an optimisation and nothing more.** Blocks are grouped into the strongly connected
+components of the graph "B reads what A writes" and the components visited in topological order,
+so a block outside every cycle runs exactly once. Only a component that is a cycle iterates.
+
+Definedness is an `Array Bool` over the wires -- every scalar wire and every element of a wire
+array -- and each statement carries the slots it reads and writes, resolved once per module.
+Registers, inputs and memories are not wires and always have a value.
+
+**The kernel reduces all of it**, and the structures are chosen for that: an association list
+rather than a `NameMap`, whose `Name.quickCmp` compares hashes built by the opaque `mixHash`;
+`insertionSort` and an index by first block rather than `Array.qsort`, a well-founded recursion;
+a bounded `for` rather than `while`, which is `partial`; and `Expr.uses` written structurally.
+Any one of those stops `kernel_rfl` on `Module.settle`, as a `declaration type mismatch` rather
+than as an error naming the culprit. Building the plan for `mesh 4 13` costs 7.2 s interpreted
+against 4.4 s with a `NameMap`; `Module.sim` builds the plan once.
+-/
+
+/-- Where each wire's definedness bit lives. -/
+structure WireSlots where
+  /-- The first slot of each wire declaration, and its shape when it is an array. -/
+  index : List (Name × Nat × Option (List Nat))
+  /-- Each slot as a signal, and its offset in its array's cell. -/
+  signals : Array (Signal × Option Nat)
+
+/-- One slot per scalar wire and per element of a wire array, from `Module.wireSignals`. -/
+def WireSlots.of (m : Module) : WireSlots := Id.run do
+  let mut index : List (Name × Nat × Option (List Nat)) := []
+  let mut sigs : Array (Signal × Option Nat) := #[]
+  for s in m.wireSignals do
+    match s, m.allArrays.lookup s.name with
+    | .elem a _, some (dims, _) =>
+        index := (a, sigs.size, some dims) :: index
+        for k in [0 : cellSize dims] do sigs := sigs.push (.elem a (rowMajorIndex dims k), some k)
+    | _, _ =>
+        index := (s.name, sigs.size, none) :: index
+        sigs := sigs.push (s, none)
+  return ⟨index, sigs⟩
+
+/-- The slots a signal names, which is none for a signal that is not a wire. -/
+def WireSlots.slotsOf (w : WireSlots) (s : Signal) : Array Nat :=
+  match w.index.lookup s.name, s with
+  | none, _ => #[]
+  | some (base, none), _ => #[base]
+  | some (base, some dims), .sig _ => (Array.range (cellSize dims)).map (base + ·)
+  | some (base, some dims), .elem _ pre =>
+      ((elementsUnder dims pre).map fun i => base + rowMajorOffset dims i).toArray
+
+def WireSlots.slotsOfAll (w : WireSlots) (ss : List Signal) : Array Nat :=
+  ss.foldl (fun acc s => acc ++ w.slotsOf s) #[]
+
+/-- A combinational statement with the slots it reads and writes resolved. -/
+inductive SettleStmt where
+  /-- Defined when everything in `reads` is, and then defines `writes`. -/
+  | leaf (s : Stmt) (reads writes : Array Nat)
+  /-- A write to a wire array through a computed index. Which element it defines is known only
+  once the index is, so the index is evaluated here as well as by `Stmt.execBlocking`; `all` is
+  every element, which a ⊥ index or a ⊥ value leaves ⊥. -/
+  | dyn (s : Stmt) (reads : Array Nat) (a : Name) (base : Nat) (dims : List Nat)
+      (idx : List Expr) (all : Array Nat)
+  /-- An `if`, strict in its condition. `writes` is what either arm assigns. -/
+  | ite (c : Expr) (reads : Array Nat) (t f : List SettleStmt) (writes : Array Nat)
+  deriving Inhabited
+
+mutual
+
+def SettleStmt.ofStmt (w : WireSlots) : Stmt → SettleStmt
+  | .if_ c t f =>
+      .ite c (w.slotsOfAll c.uses) (SettleStmt.ofList w t) (SettleStmt.ofList w f)
+        (w.slotsOfAll (Stmt.targetsList t ++ Stmt.targetsList f))
+  | s@(.setDyn a _ ds idx _) =>
+      match w.index.lookup a with
+      | some (base, some _) =>
+          .dyn s (w.slotsOfAll s.uses) a base ds idx (w.slotsOf (.elem a []))
+      | _ => .leaf s (w.slotsOfAll s.uses) #[]
+  | s => .leaf s (w.slotsOfAll s.uses) (w.slotsOfAll s.targets)
+
+def SettleStmt.ofList (w : WireSlots) : List Stmt → List SettleStmt
+  | [] => []
+  | s :: rest => SettleStmt.ofStmt w s :: SettleStmt.ofList w rest
+
+end
+
+/-- Mark every slot in `ks`. -/
+@[inline] private def markAll (d : Array Bool) (ks : Array Nat) (b : Bool) : Array Bool :=
+  ks.foldl (fun d k => d.set! k b) d
+
+mutual
+
+/-- Run one statement under blocking assignment, tracking definedness alongside the state. A
+statement that reads a ⊥ leaves its targets ⊥ and its targets' old values in the state, where
+nothing reads them: every read of a ⊥ slot is skipped the same way. -/
+def SettleStmt.run (σ : State) (d : Array Bool) : SettleStmt → Except EvalError (State × Array Bool)
+  | .leaf s reads writes =>
+      if reads.all (d[·]!) then do
+        let σ ← Stmt.execBlocking σ s
+        .ok (σ, markAll d writes true)
+      else .ok (σ, markAll d writes false)
+  | .dyn s reads a base dims idx all =>
+      if reads.all (d[·]!) then do
+        let off ← dynOffset a dims (← Expr.evalIndices σ idx)
+        let σ ← Stmt.execBlocking σ s
+        .ok (σ, d.set! (base + off) true)
+      else .ok (σ, markAll d all false)
+  | .ite c reads t f writes =>
+      if reads.all (d[·]!) then do
+        let cb ← (← Expr.eval σ c).atWidth 1 "if condition"
+        if cb = 1#1 then SettleStmt.runList σ d t else SettleStmt.runList σ d f
+      else .ok (σ, markAll d writes false)
+
+def SettleStmt.runList (σ : State) (d : Array Bool) :
+    List SettleStmt → Except EvalError (State × Array Bool)
+  | [] => .ok (σ, d)
+  | s :: rest => do
+      let (σ, d) ← SettleStmt.run σ d s
+      SettleStmt.runList σ d rest
+
+end
+
+/-- A combinational block, compiled. -/
+structure SettleBlock where
+  body : List SettleStmt
+  /-- Every slot the block may define. -/
+  writes : Array Nat
+  deriving Inhabited
+
+/-- A strongly connected component of the block graph. `cyclic` when it has to iterate: more
+than one block, or one block reading its own output before it writes it. -/
+structure SettleComp where
+  blocks : Array SettleBlock
+  cyclic : Bool
+
+structure SettlePlan where
+  slots : WireSlots
+  /-- In topological order: every block a component reads from is in an earlier one. -/
+  comps : Array SettleComp
+
+/-- The strongly connected components of a graph given by its successor lists, in topological
+order -- a component before every component it has an edge to.
+
+Tarjan's algorithm, with the recursion made an explicit stack so a long chain cannot exhaust the
+native one. It emits a component once everything reachable from it has been emitted, which is
+reverse topological order, hence the final `reverse`. -/
+def sccs (succs : Array (Array Nat)) : Array (Array Nat) := Id.run do
+  let n := succs.size
+  let mut index : Array (Option Nat) := Array.replicate n none
+  let mut low : Array Nat := Array.replicate n 0
+  let mut onStack : Array Bool := Array.replicate n false
+  let mut stack : Array Nat := #[]
+  let mut counter := 0
+  let mut out : Array (Array Nat) := #[]
+  let edges := succs.foldl (· + ·.size) 0
+  for root in [0 : n] do
+    if index[root]!.isSome then continue
+    index := index.set! root (some counter); low := low.set! root counter; counter := counter + 1
+    stack := stack.push root; onStack := onStack.set! root true
+    -- Each frame is a node and how many of its successors it has looked at.
+    let mut frames : Array (Nat × Nat) := #[(root, 0)]
+    for _ in [0 : n + edges + 1] do
+      let some (v, i) := frames.back? | break
+      if h : i < succs[v]!.size then
+        frames := frames.pop.push (v, i + 1)
+        let w := succs[v]![i]
+        match index[w]! with
+        | none =>
+            index := index.set! w (some counter); low := low.set! w counter
+            counter := counter + 1
+            stack := stack.push w; onStack := onStack.set! w true
+            frames := frames.push (w, 0)
+        | some iw => if onStack[w]! then low := low.set! v (min low[v]! iw)
+      else
+        frames := frames.pop
+        if some low[v]! == index[v]! then
+          let mut comp : Array Nat := #[]
+          for _ in [0 : stack.size] do
+            let some x := stack.back? | break
+            stack := stack.pop; onStack := onStack.set! x false
+            comp := comp.push x
+            if x == v then break
+          out := out.push comp.reverse
+        if let some (u, _) := frames.back? then low := low.set! u (min low[u]! low[v]!)
+  return out.reverse
+
+/-- Ascending order, by structural recursion so that the kernel reduces it, as it does not
+`Array.qsort`. The lists sorted are a component's blocks, almost always one. -/
+def insertionSort : List Nat → List Nat
+  | [] => []
+  | x :: xs => ins x (insertionSort xs)
+where
+  ins (x : Nat) : List Nat → List Nat
+    | [] => [x]
+    | y :: ys => if x ≤ y then x :: y :: ys else y :: ins x ys
+
+/-- The same components in a topological order that keeps source order wherever the graph
+allows: Kahn's algorithm over the components, taking the one whose first block comes earliest
+whenever several are ready. That is `SettleOrder.of`'s tie-break, and for the same reason: a
+module already in dependency order runs its blocks as written, so two independent blocks that
+both fail fail in the order a reader expects, and in the order the compiled evaluator, which
+walks `settleOrder`, fails them. -/
+def stableOrder (succs : Array (Array Nat)) (comps : Array (Array Nat)) : Array (Array Nat) :=
+  Id.run do
+  let n := comps.size
+  let mut compOf : Array Nat := Array.replicate succs.size 0
+  for h : c in [0 : n] do
+    for b in comps[c] do compOf := compOf.set! b c
+  let mut csuccs : Array (Array Nat) := Array.replicate n #[]
+  let mut indeg : Array Nat := Array.replicate n 0
+  for h : b in [0 : succs.size] do
+    for b' in succs[b] do
+      let (c, c') := (compOf[b]!, compOf[b']!)
+      if c != c' && !csuccs[c]!.contains c' then
+        csuccs := csuccs.modify c (·.push c')
+        indeg := indeg.modify c' (· + 1)
+  -- Components by their first block, which is where a reader of the source would put them. The
+  -- components partition the blocks, so no two share a first block and indexing by it sorts.
+  let mut firstOf : Array (Option Nat) := Array.replicate succs.size none
+  for h : c in [0 : n] do
+    firstOf := firstOf.set! (comps[c].foldl min succs.size) (some c)
+  let byFirst := firstOf.filterMap id
+  let mut done : Array Bool := Array.replicate n false
+  let mut out : Array (Array Nat) := #[]
+  let mut lo := 0
+  for _ in [0 : n] do
+    -- A bounded `for` rather than `while`, which is `partial` and opaque to the kernel.
+    for _ in [lo : n] do
+      if done[byFirst[lo]!]! then lo := lo + 1 else break
+    let mut pick : Option Nat := none
+    for k in [lo : n] do
+      let c := byFirst[k]!
+      if !done[c]! && indeg[c]! == 0 then
+        pick := some c
+        break
+    let some c := pick | break
+    done := done.set! c true
+    out := out.push (insertionSort comps[c]!.toList).toArray
+    for c' in csuccs[c]! do indeg := indeg.modify c' (· - 1)
+  return out
+
+/-- Compile a module's combinational blocks for `SettlePlan.run`: resolve every slot, build the
+block graph from what each block reads from outside itself, and order its components. -/
+def SettlePlan.of (m : Module) : SettlePlan := Id.run do
+  let w := WireSlots.of m
+  let procs := (m.body.filter Process.isCombinational).toArray
+  let blocks := procs.map fun p =>
+    ({ body := SettleStmt.ofList w p.body, writes := w.slotsOfAll p.targets } : SettleBlock)
+  -- Which blocks write each slot. One, in a checked module.
+  let mut writers : Array (Array Nat) := Array.replicate w.signals.size #[]
+  for h : b in [0 : blocks.size] do
+    for k in blocks[b].writes do writers := writers.modify k (·.push b)
+  let mut succs : Array (Array Nat) := Array.replicate blocks.size #[]
+  let mut selfLoop : Array Bool := Array.replicate blocks.size false
+  for h : b in [0 : procs.size] do
+    for k in w.slotsOfAll (procs[b].externalUses m.allArrays) do
+      for a in writers[k]! do
+        if a == b then selfLoop := selfLoop.set! b true
+        else if !succs[a]!.contains b then succs := succs.modify a (·.push b)
+  return { slots := w, comps := (stableOrder succs (sccs succs)).map fun c =>
+    { blocks := c.map (blocks[·]!), cyclic := c.size > 1 || c.any (selfLoop[·]!) } }
+
+/-- The value a slot holds in a state, for the monotonicity check. -/
+private def slotValue (w : WireSlots) (σ : State) (k : Nat) : Option Value :=
+  match w.signals[k]? with
+  | some (s, off) =>
+      match σ.lookup s.name, off with
+      | some (.sig v), none => some v
+      | some (.mem ws), some o => ws[o]?
+      | _, _ => none
+  | none => none
+
+/-- Settle, and report how many passes each cyclic component took.
+
+A component that is not a cycle runs once. A cyclic one runs until a pass defines nothing new,
+or until all it writes is defined, which no further pass could change; it cannot take more passes
+than it has slots, since each pass but the last defines at least one. Every re-run of a block is
+checked against what it produced before -- `nonMonotone` -- which strictness guarantees and the
+fixed point depends on. -/
+def SettlePlan.runPasses (p : SettlePlan) (σ : State) : Except EvalError (State × List Nat) := do
+  let mut d : Array Bool := Array.replicate p.slots.signals.size false
+  let mut σ := σ
+  let mut passes : List Nat := []
+  for c in p.comps do
+    if !c.cyclic then
+      for b in c.blocks do
+        (σ, d) ← SettleStmt.runList σ d b.body
+    else
+      let writes := c.blocks.foldl (· ++ ·.writes) #[]
+      let mut n := 0
+      for _ in [0 : writes.size + 1] do
+        let before := writes.foldl (fun k i => if d[i]! then k + 1 else k) 0
+        for b in c.blocks do
+          let had := b.writes.filterMap fun k =>
+            if d[k]! then some (k, slotValue p.slots σ k) else none
+          (σ, d) ← SettleStmt.runList σ d b.body
+          for (k, v) in had do
+            if !d[k]! || slotValue p.slots σ k != v then
+              throw (.nonMonotone (p.slots.signals[k]!.1))
+        n := n + 1
+        let after := writes.foldl (fun k i => if d[i]! then k + 1 else k) 0
+        if after == writes.size || after == before then break
+      passes := passes ++ [n]
+  let undefined := (List.range d.size).filter (!d[·]!)
+  if !undefined.isEmpty then
+    throw (.undefinedAfterSettle (undefined.map (p.slots.signals[·]!.1)))
+  return (σ, passes)
+
+def SettlePlan.run (p : SettlePlan) (σ : State) : Except EvalError State :=
+  (·.1) <$> p.runPasses σ
+
+/-- Run the combinational logic to its fixed point. See the section above.
+
+Compiles the module first, which is the right shape for a one-shot `#guard` and the wrong one
+for a schedule family; `Module.sim` compiles once and settles against the result. -/
 def Module.settle (m : Module) (σ : State) : Except EvalError State :=
-  Module.settleWith m.settleOrder σ
+  (SettlePlan.of m).run σ
+
+/-- How many passes each cyclic component of the block graph took to settle, in topological
+order. Empty when no block reads, directly or through others, what it writes. -/
+def Module.settlePasses (m : Module) (σ : State) : Except EvalError (List Nat) :=
+  (·.2) <$> (SettlePlan.of m).runPasses σ
+
+/-- Whether one blocking pass over `steps` from `σ` reaches the state `m.settle` does, checked
+twice: once with every wire of `σ` cleared to zero and once with every wire set to all ones.
+
+`m.settle` reads no wire's incoming value, so its answer is the same from both. A single pass
+does read one -- any wire `steps` fails to assign keeps it -- and since no value is both zero and
+all ones, a statement missing from `steps` is visible from one seed or the other whatever it
+computes; from one seed alone it is invisible whenever its result equals the seed. Registers,
+inputs and memories keep their values in `σ`. -/
+def Module.settlesAs (m : Module) (σ : State) (steps : List Stmt) : Bool :=
+  let held := m.heldNames
+  let fill (ones : Bool) (v : Value) : Value :=
+    Value.ofNat v.width (if ones then 2 ^ v.width - 1 else 0)
+  let seed (ones : Bool) : State := σ.map fun (x, c) =>
+    if held.contains x then (x, c) else
+      match c with
+      | .sig v => (x, .sig (fill ones v))
+      | .mem vs => (x, .mem (vs.map (fill ones)))
+  [false, true].all fun ones =>
+    let σ0 := seed ones
+    match m.settle σ0, Stmt.execBlockingList σ0 steps with
+    | .ok a, .ok b => toString (repr a) == toString (repr b)
+    | _, _ => false
 
 /-- Take a clock edge: run the sequential processes. -/
 def Module.clockEdge (m : Module) (σ : State) : Except EvalError State :=
@@ -849,7 +1235,7 @@ family, so this is the one place where the distinction is worth tens of thousand
 The representation is `Except EvalError State`, because `Module.settleWith` returns one: `settle`
 is then a `bind`, and the evaluator needs no wrapper of its own. -/
 def Module.sim (m : Module) : Sim :=
-  let order := m.settleOrder
+  let plan := SettlePlan.of m
   let ins := m.drivable
   { Rep := Except EvalError State
     init := .ok m.initState
@@ -857,12 +1243,12 @@ def Module.sim (m : Module) : Sim :=
     error := fun σ => match σ with | .error e => some e | .ok _ => none
     settle := fun σ inputs => σ.bind (fun s => do
       checkDriven ins inputs
-      Module.settleWith order (s.apply inputs))
+      plan.run (s.apply inputs))
     stepClock := fun clk σ inputs => σ.bind (fun s => do
       checkDriven ins inputs
-      let s ← Module.settleWith order (s.apply inputs)
+      let s ← plan.run (s.apply inputs)
       let s ← m.clockEdgeOn clk s
-      Module.settleWith order s) }
+      plan.run s) }
 
 /-- So that a testbench written against `Sim` still reads `refinesAlongAll fifo4 ..`, with the
 design named directly. -/
