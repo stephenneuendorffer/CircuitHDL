@@ -662,11 +662,18 @@ Instantiation is performed by flattening, and flattening is renaming: every sign
 mentions becomes either the parent signal bound to that port, or an instance-prefixed local.
 -/
 
+mutual
+
 /-- Rename every signal and memory an expression mentions.
 
 The substitution maps to a `BindTarget` rather than to a `Name` because a port may be tied to an
 array element: a *read* of such a port is a read of that element. Everything a submodule declares
-for itself maps to `.sig`, so only the bound ports take the other branch. -/
+for itself maps to `.sig`, so only the bound ports take the other branch.
+
+The index list of a `select` is renamed by `Expr.renameList` rather than `List.map`, so the
+recursion is structural. Through `map` Lean compiles the definition by well-founded recursion,
+which the kernel does not unfold, and a flattened instance's every expression then stops a kernel
+reduction of `Module.settle`. -/
 def Expr.rename (f : Name → BindTarget) : Expr → Expr
   | .var x =>
       match f x with
@@ -694,8 +701,16 @@ def Expr.rename (f : Name → BindTarget) : Expr → Expr
       let (n, w', ds', i') := (f a).reindex w ds i
       .elem n w' ds' i'
   | .select a w ds idx =>
-      let (n, w', ds', idx') := (f a).reindexDyn w ds (idx.map (Expr.rename f))
+      let (n, w', ds', idx') := (f a).reindexDyn w ds (Expr.renameList f idx)
       .select n w' ds' idx'
+termination_by structural e => e
+
+def Expr.renameList (f : Name → BindTarget) : List Expr → List Expr
+  | [] => []
+  | e :: rest => e.rename f :: Expr.renameList f rest
+termination_by structural es => es
+
+end
 
 /-- Rename an array *place*, composing a bound array's prefix onto it the way `reindex` does for
 an access. An array bound to anything that is not an array keeps its own shape under the new
@@ -726,7 +741,7 @@ def Stmt.rename (f : Name → BindTarget) : Stmt → Stmt
   -- Both sides are places, so both compose whatever prefix they were bound through.
   | .assignArr dst src => .assignArr (renameRef f dst) (renameRef f src)
   | .setDyn a w ds idx d =>
-      let (n, w', ds', idx') := (f a).reindexDyn w ds (idx.map (Expr.rename f))
+      let (n, w', ds', idx') := (f a).reindexDyn w ds (Expr.renameList f idx)
       .setDyn n w' ds' idx' (d.rename f)
   | .if_ c t e => .if_ (c.rename f) (Stmt.renameList f t) (Stmt.renameList f e)
 

@@ -1625,6 +1625,23 @@ Three things make it work, and each is easy to undo:
   (`partial`), and `Expr.uses` recursing through `flatMap` (which makes Lean fall back to
   well-founded recursion). `Name ==`, Tarjan's `sccs`, `Array` folds and `for` over a range all
   reduce. The cost is the plan for `mesh 4 13`: 7.2 s interpreted against 4.4 s, pinned to one core.
+- **So must everything flattening produced.** `Expr.rename` renamed a `select`'s indices through
+  `idx.map (Expr.rename f)`, which Lean compiles by well-founded recursion, so every expression
+  of a flattened instance was stuck -- 93 of the five-stage core's 127 combinational blocks, and
+  none of the divider's or the FIFO's, which have no instances. `Expr.renameList` makes it
+  structural. A metaprogram listing every `CircuitHdl` constant whose value mentions
+  `WellFounded.fix` found it and nothing else; run one before bisecting by hand.
+- **A dynamic array read keeps a constant width.** `x[rs1]` used to read a `Value` out of the cell
+  and compare its width with the declared one afterwards, which at a symbolic index is a
+  comparison between two unknowns. When every index is too narrow to leave its dimension --
+  `indicesFit`, true of a register file's five-bit index -- `Expr.eval` views the cell at the
+  element width first and indexes that, so the result is `⟨elemW, _⟩` whatever the index is.
+  `CircuitHdl/SelectChain.lean`'s theorems split on the same test.
+
+**A probe that does not elaborate reports a kernel mismatch too.** Indexing a list of `Process`es
+with `[k]!` needs `Inhabited Process`, which does not exist, so the probe's definition became an
+error term and every theorem over it read as a reduction failure -- all of them, which pointed at
+the wrong function. Use `[k]?` and compare against `some`.
 
 The typed model -- `Inputs`, `Regs`, `Wires`, `comb`, `next`, `toState` -- is rendered by
 `scripts/RenderModel.lean`, which spells each operator the way `Expr.eval` reduces it. Nothing

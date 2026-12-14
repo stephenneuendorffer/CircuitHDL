@@ -121,6 +121,17 @@ def getMem? (σ : State) (x : Name) (i : Nat) : Except EvalError Value :=
   | some (.sig _) => .error (.check (.notAMemory x))
   | none => .error (.check (.unboundMem x))
 
+/-- Every word of an array viewed at width `w`, for a read whose index cannot leave it. -/
+def getMemAt? (σ : State) (x : Name) (w : Nat) : Except EvalError (List (BitVec w)) :=
+  match σ.lookup x with
+  | some (.mem ws) => go ws
+  | some (.sig _) => .error (.check (.notAMemory x))
+  | none => .error (.check (.unboundMem x))
+where
+  go : List Value → Except EvalError (List (BitVec w))
+    | [] => .ok []
+    | v :: vs => do return (← v.atWidth w s!"element of array '{x}'") :: (← go vs)
+
 /-- Write one word of a memory, leaving the rest alone. -/
 def setMem (σ : State) (x : Name) (i : Nat) (v : Value) : Except EvalError State :=
   match σ.lookup x with
@@ -387,6 +398,13 @@ where
         else if dims.length = 1 then .error (.indexOutOfRange a i d)
         else .error (.dimOutOfRange a k i d)
 
+/-- Whether each index's width confines it to its dimension, so that no value it can hold is out
+of range: a five-bit index into thirty-two registers. Decided on widths alone. -/
+def indicesFit : List Nat → List Nat → Bool
+  | [], [] => true
+  | d :: ds, w :: ws => decide (2 ^ w ≤ d) && indicesFit ds ws
+  | _, _ => false
+
 /-- View both operands of a binary operation at width `w`.
 
 Public, unlike the other helpers here, because a proof about `.bin` or `.cmp` has to unfold it --
@@ -453,12 +471,22 @@ def Expr.eval (σ : State) : Expr → Except EvalError Value
       else .error (.check (.widthMismatch s!"element of array '{a}'" elemW v.width))
   -- An index past the end is an error here and element 0 in the netlist, where the mux chain has
   -- nowhere to put one. `CircuitHdlTest/Circt.lean` pins the divergence.
+  --
+  -- An index whose width confines it to the array needs no range check, and takes a path where
+  -- every element is viewed at `elemW` first and the word chosen among the bits. That keeps the
+  -- result's width a constant when the index is symbolic, which is what lets the kernel reduce a
+  -- register-file read: the other path's range check and list lookup are both stuck on a
+  -- symbolic offset. Both paths answer alike on any array whose elements all have width `elemW`.
   | .select a elemW ds idx => do
-      let vs ← Expr.evalIndices σ idx
-      let off ← dynOffset a ds vs
-      let v ← σ.getMem? a off
-      if v.width = elemW then .ok v
-      else .error (.check (.widthMismatch s!"element of array '{a}'" elemW v.width))
+      let vs ← Expr.evalIndexValues σ idx
+      if indicesFit ds (vs.map Value.width) then
+        let bs ← σ.getMemAt? a elemW
+        .ok ⟨elemW, bs.getD (rowMajorOffset ds (vs.map Value.toNat)) 0⟩
+      else
+        let off ← dynOffset a ds (vs.map Value.toNat)
+        let v ← σ.getMem? a off
+        if v.width = elemW then .ok v
+        else .error (.check (.widthMismatch s!"element of array '{a}'" elemW v.width))
 
 /-- A dynamic access's indices, as numbers, left to right.
 
@@ -468,6 +496,11 @@ same shape and the same reason as `Expr.widthList?`. -/
 def Expr.evalIndices (σ : State) : List Expr → Except EvalError (List Nat)
   | [] => .ok []
   | e :: es => do return (← Expr.eval σ e).toNat :: (← Expr.evalIndices σ es)
+
+/-- `Expr.evalIndices` keeping the values, whose widths `indicesFit` reads. -/
+def Expr.evalIndexValues (σ : State) : List Expr → Except EvalError (List Value)
+  | [] => .ok []
+  | e :: es => do return (← Expr.eval σ e) :: (← Expr.evalIndexValues σ es)
 
 end
 
