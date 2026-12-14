@@ -127,8 +127,8 @@ theorem eval_select_eq_elem {σ : State} {a : Name} {elemW count : Nat} {addr : 
     Expr.eval σ (.select a elemW [count] [addr])
       = Expr.eval σ (.elem a elemW [count] [av.toNat]) := by
   simp only [Expr.eval, Expr.evalIndexValues, haddr, Except.bind_ok, pure_bind, List.map,
-    hfit, Bool.false_eq_true, ite_false, dynOffset, dynOffset.go, rowMajorStrides, hlt, if_pos,
-    List.prod_nil, Nat.mul_one, Nat.add_zero, rowMajorOffset_singleton, List.headD, List.head?]
+    hfit, Bool.false_eq_true, ite_false, dynOffset, dynOffset.go, rowMajorStrides, hlt, ite_eq_left,
+    List.prod_nil, Nat.mul_one, Nat.add_zero, rowMajorOffset_singleton, List.headD]
 
 /-- Viewing every word of an array at the width all of them have succeeds, and the word at each
 index is the bits of the value there. -/
@@ -142,7 +142,7 @@ theorem getMemAt_go_eq {x : Name} {elemW : Nat} : ∀ (ws : List Value),
       subst hv
       obtain ⟨bs, hbs, hlen, hget⟩ := getMemAt_go_eq (x := x) vs (fun v hv => hw v (by simp [hv]))
       refine ⟨vb :: bs, ?_, by simp [hlen], fun i h1 h2 => ?_⟩
-      · simp only [State.getMemAt?.go, Value.atWidth_mk, hbs, Except.bind_ok, pure_bind]; rfl
+      · simp only [State.getMemAt?.go, Value.atWidth_mk, hbs, Except.bind_ok]; rfl
       · cases i with
         | zero => rfl
         | succ i => exact hget i (by simpa using h1) (by simpa using h2)

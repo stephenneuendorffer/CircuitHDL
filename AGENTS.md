@@ -1686,6 +1686,37 @@ module**: the tick is one declaration and a declaration is serial.
 - Two model mutations -- `pc + 8` for `pc + 4` in `next`, and two register-file entries swapped
   in the `rf1` read -- each falsify `tick` and leave `initState_eq` standing.
 
+### The core keeps the divider's contract
+
+`CircuitHdlTest/Riscv/PipeDiv.lean` proves `riscvPipelined` meets the parent's side of
+`DivTick.contract`, for every input stream and kernel-only: the unit is idle whenever EX
+advances, so whatever enters EX finds the unit idle; EX is held and `take` low until `done`; and EX/MEM
+latches `DivTick.spec` of the operands the divider was started with, at least sixty-five ticks
+later. **3.2 s on core 100 against a 1.1 s import floor**, because the expensive part --
+reducing a tick of a 127-wire core -- was paid once in `PipeTick` and every lemma here reduces
+`next` or `comb` for one field.
+
+- **The invariant is two clauses, and each is needed for a different reason.** `Owned` says the
+  unit is never busy and holding an answer at once, and that either state implies a valid
+  division in ID/EX. Dropping the first falsifies `owned_step` and `idle_after_advance`. Dropping
+  the second leaves `owned_step` standing -- the first clause is inductive alone -- and
+  falsifies `idle_after_advance` only: a unit busy behind a non-division does not stall EX, so EX
+  advances and leaves the unit busy.
+- **The bridge is three `kernel_rfl` equations**, `next_div`, `done_div` and `y_div`, saying the
+  core's divider registers step as `DivTick.next` of the inputs the core computes. Every
+  argument about the divider then happens in `DivTick`'s eleven-register model rather than the
+  core's ninety.
+- **`regs0` is tied to `initState` by unification**, not restated: `initState_regs0` is
+  `⟨_, initState_eq⟩`, and setting one field of `regs0` to 1 fails to elaborate.
+- Three model mutations, each run: EX not stalling on a pending division (`holdD := memBusy`)
+  falsifies `owned_step`, `holdD_of_pending` and `idle_after_advance`; consuming the answer
+  while EX is held (`divTake := ~memBusy`) falsifies `take_of_hold`; reading `divReq` as the
+  divider's `take` falsifies `next_div`.
+
+What stays open is that `exA` and `exB` are the right register values -- forwarding -- and that
+the instruction in ID/EX is the one the program put there, which is a decode invariant over
+the fetch protocol.
+
 ### A refinement for all time: the shift FIFO
 
 `CircuitHdlTest/Fifo/ShiftUnbounded.lean` proves `shiftFifo 4 8` refines `AbstractQueueModel`
