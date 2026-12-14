@@ -189,6 +189,19 @@ and small is what success looks like.
 like. Under `taskset -c 12` the mesh figure was 123.3-125.7 ms across five runs. This is a
 different effect from the queueing artifact above and needs a different remedy.
 
+**And check the clock of the core you pin to.** On 2026-12-13 every core of socket 0 ran at
+**400 MHz under load**, against 3.7 GHz on socket 1, read from `scaling_cur_freq` while a busy
+loop held the core. `CircuitHdlTest/Riscv/PipeTick.lean` read 640 s on cores 12 and 20 and 102 s
+on core 100 -- the same file, the same binary, and a stable figure on each side, which is what
+made it look like a property of the module. Core 12 is on socket 0, so the 123 ms mesh tick above
+may be this rather than NUMA; nothing recorded says what the clock was then. `scripts/profile.sh`
+now spins a single pinned core for a second first and warns when it runs below half its rated
+clock. Pin to a core it does not warn about, and say which core a figure came from.
+
+Recorded figures in this file taken under `taskset -c 12` are internally comparable only if the
+socket's clock did not move between them, and nothing checked that. Treat a large difference
+between two of them with suspicion until both are re-measured on a core known to be at speed.
+
 ## Tests are compile-time, and a test is not a proof
 
 A green build *is* a passing run. There is no runner. But the forms differ in what they buy:
@@ -1687,8 +1700,8 @@ The structure is a simulation proof over the rendered model, and it is the reusa
 the abstraction as the queue moves and shows the queue's outputs; and an induction over the input
 list that never looks at the design. `step_ok` splits on the three control bits and the five
 reachable counts and closes each of the forty cases by `kernel_rfl` over symbolic data words.
-Serially under `taskset -c 12` the module reads 26.7 s and 27.0 s against an import floor of
-9.0 s and 8.7 s, measured with a file holding its imports alone.
+Serially on core 100 the module reads 3.6 s against an import floor of 1.6 s, measured with a
+file holding its imports alone; the 26.7 s first recorded here was core 12 at 400 MHz.
 
 - **The renderer reaches arrays now**, as one field per element, which is all this needed: a
   static index renders as a field name and `toState` reassembles the `.mem` cell.
@@ -2263,8 +2276,8 @@ It went by `CircuitHdlTest/Riscv/DivTick.lean`'s route rather than the one recor
 `tick` hands back the model's next registers as a `toState`, so no invariant on `State` has to
 be re-established after a tick, and the sequencer is five lemmas about `next` --
 `next_start`, `next_busy`, `next_last`, `next_hold` and `final_y` -- with the iterations an
-induction over the model's registers. Serially under `taskset -c 12` the module reads 29.4 s
-twice, against an import floor of 7.6 s and 7.5 s.
+induction over the model's registers. Serially on core 100 the module reads 4.3 s against an
+import floor of 1.1 s; the 29.4 s first recorded here was core 12 at 400 MHz.
 
 - **The step lemmas want `simp`, not `kernel_rfl`.** `next_start` with the other registers
   free is a kernel mismatch: `doneR`'s hold arm tests `take &&& 0#1 = 1#1` with `take` free,
