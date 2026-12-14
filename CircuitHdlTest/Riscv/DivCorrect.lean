@@ -18,6 +18,12 @@ that the answer holds for as long as `take` stays low. `spec_eq_riscv` says `spe
 `Veir.Data.RISCV`'s four functions, so the specification is the one the ALU theorems use, written
 in another repository.
 
+`contract` is the same result in the form a parent can use: inputs are a list of vectors, one per
+tick, and only the first -- the one that starts the division -- is held. `done` is low for
+sixty-four ticks and then high with `y = spec i0` until a tick asserts `take`, whatever `req`,
+the operands and the operation do meanwhile; `next_take` says the taking tick leaves the unit
+idle. It is stated on the model, and `tick` carries it to the design.
+
 ### How
 
 `CircuitHdlTest/Riscv/DivTick.lean` makes one tick of the design one `next` of a typed model, and
@@ -307,6 +313,134 @@ theorem riscvDiv_divides (i : Inputs) (hrst : i.rst = 0) (hreq : i.req = 1) :
       rfl
     · rw [query_y, show 64 + m + 1 = 65 + m by omega, run_add,
         run_65 i _ hrst hreq rfl rfl, run_hold i hrst htake, final_y]
+
+/-! ### The contract a parent can rely on
+
+`riscvDiv_divides` holds the inputs still. A core does not: once a division starts, EX goes on
+presenting whatever reaches it, and `req`, `a`, `b` and the operation are free to change. The
+lemmas below run the model over an arbitrary list of input vectors instead, and `contract`
+says only the starting vector reaches the answer. -/
+
+/-- The model driven by one input vector per tick. -/
+def runL : List Inputs → Regs → Regs
+  | [], r => r
+  | i :: is, r => runL is (next i r)
+
+theorem runL_append (xs ys : List Inputs) (r : Regs) :
+    runL (xs ++ ys) r = runL ys (runL xs r) := by
+  induction xs generalizing r with
+  | nil => rfl
+  | cons i xs ih => exact ih _
+
+/-- Mid-division, inputs other than `rst` are ignored and `done` stays low. -/
+theorem runL_mid : ∀ (is : List Inputs) (r : Regs), (∀ i ∈ is, i.rst = 0) →
+    r.busy = 1 → r.doneR = 0 → is.length < r.cnt.toNat →
+    (runL is r).busy = 1 ∧ (runL is r).doneR = 0 ∧
+      (runL is r).cnt.toNat = r.cnt.toNat - is.length := by
+  intro is
+  induction is with
+  | nil => intro r _ hb hd _; exact ⟨hb, hd, by simp [runL]⟩
+  | cons i is ih =>
+      intro r hr hb hd hc
+      simp only [List.length_cons] at hc
+      have hne : r.cnt ≠ 1 := fun h => by rw [h] at hc; simp at hc
+      have hsub : (r.cnt - 1).toNat = r.cnt.toNat - 1 := by
+        rw [BitVec.toNat_sub_of_le (by rw [BitVec.le_def]; simp; omega)]; simp
+      have hn := next_busy i r (hr i (by simp)) hb hd hne
+      have := ih (next i r) (fun j hj => hr j (by simp [hj])) (by rw [hn]; exact hb)
+        (by rw [hn]; exact hd)
+        (by rw [hn]; show is.length < (r.cnt - 1).toNat; rw [hsub]; omega)
+      rw [runL]
+      refine ⟨this.1, this.2.1, ?_⟩
+      rw [this.2.2, hn]; show (r.cnt - 1).toNat - is.length = _; rw [hsub]
+      simp only [List.length_cons]; omega
+
+/-- From `cnt = n`, `n` ticks finish the division, whatever else is driven. -/
+theorem runL_busy : ∀ (is : List Inputs) (r : Regs), (∀ i ∈ is, i.rst = 0) →
+    r.busy = 1 → r.doneR = 0 → r.cnt.toNat = is.length → is ≠ [] →
+    runL is r =
+      { r with num := (hwIter r.dvsr is.length (r.num, r.rem)).1,
+               rem := (hwIter r.dvsr is.length (r.num, r.rem)).2, cnt := 0, busy := 0,
+               doneR := 1 } := by
+  intro is
+  induction is with
+  | nil => intro _ _ _ _ _ h; exact absurd rfl h
+  | cons i is ih =>
+      intro r hr hb hd hc _
+      cases is with
+      | nil =>
+          have : r.cnt = 1 := BitVec.eq_of_toNat_eq (by simpa using hc)
+          simp only [runL, next_last i r (hr i (by simp)) hb hd this]
+          rfl
+      | cons j js =>
+          have hne : r.cnt ≠ 1 := fun h => by rw [h] at hc; simp at hc
+          rw [runL, next_busy i r (hr i (by simp)) hb hd hne,
+            ih _ (fun k hk => hr k (by simp [hk])) (by exact hb) (by exact hd) (by
+              show (r.cnt - 1).toNat = _
+              rw [BitVec.toNat_sub_of_le (by rw [BitVec.le_def]; simp at hc ⊢; omega)]
+              simp at hc ⊢; omega) (by simp)]
+          simp only [List.length_cons, hwIter_succ' r.dvsr (r.num, r.rem) (js.length + 1)]
+
+/-- A finished division holds while `take` is low, whatever else is driven. -/
+theorem runL_hold (i0 : Inputs) : ∀ (is : List Inputs), (∀ i ∈ is, i.rst = 0 ∧ i.take = 0) →
+    runL is (final i0) = final i0 := by
+  intro is
+  induction is with
+  | nil => intro _; rfl
+  | cons i is ih =>
+      intro h
+      rw [runL, next_hold i _ (h i (by simp)).1 (h i (by simp)).2 rfl rfl,
+        ih (fun j hj => h j (by simp [hj]))]
+
+/-- Taking a finished answer leaves the unit idle, which is a start's precondition. -/
+theorem next_take (i : Inputs) (r : Regs) (hrst : i.rst = 0) (htake : i.take = 1)
+    (hb : r.busy = 0) (hd : r.doneR = 1) :
+    (next i r).busy = 0 ∧ (next i r).doneR = 0 := by
+  obtain ⟨rst, req, take, sgn, remSel, a, b⟩ := i
+  obtain ⟨num, rem, dvsr, cnt, busy, doneR, negQ, negR, byZero, dvnd, wantRem⟩ := r
+  simp only at hrst htake hb hd
+  subst hrst htake hb hd
+  simp [next, comb]
+
+/-- `y` reads registers only. -/
+theorem comb_y (i i' : Inputs) (r : Regs) : (comb i r).y = (comb i' r).y := rfl
+
+/-- **The divider's contract**, on the model. Start an idle unit with `i0`; drive anything with
+`rst` low. Then for the first sixty-four ticks `done` is low; from tick sixty-five, for as long
+as `take` has been low since, `done` is high and `y` is `spec i0`; and the tick that takes the
+answer leaves the unit idle. Only `i0` enters the answer. -/
+theorem contract (r : Regs) (hb : r.busy = 0) (hd : r.doneR = 0) (i0 : Inputs)
+    (hreq : i0.req = 1) (rest : List Inputs) (hrst : ∀ i ∈ i0 :: rest, i.rst = 0) :
+    (∀ t, t < 64 → (runL (i0 :: rest.take t) r).doneR = 0) ∧
+    (∀ t, 64 ≤ t → t ≤ rest.length → (∀ i ∈ (rest.take t).drop 64, i.take = 0) →
+      runL (i0 :: rest.take t) r = final i0 ∧
+      (runL (i0 :: rest.take t) r).doneR = 1 ∧
+      ∀ i, (comb i (runL (i0 :: rest.take t) r)).y = spec i0) := by
+  have h0 : i0.rst = 0 := hrst i0 (by simp)
+  have hr : ∀ i ∈ rest, i.rst = 0 := fun i hi => hrst i (by simp [hi])
+  have hrt : ∀ t, ∀ i ∈ rest.take t, i.rst = 0 := fun t i hi => hr i (List.mem_of_mem_take hi)
+  refine ⟨fun t ht => ?_, fun t h64 hlen hhold => ?_⟩
+  · rw [runL, next_start i0 r h0 hreq hb hd]
+    have hl : (rest.take t).length ≤ t := List.length_take_le _ _
+    exact (runL_mid _ _ (hrt t) rfl rfl (by simp [loaded]; omega)).2.1
+  · have hfin : runL (i0 :: rest.take t) r = final i0 := by
+      have hsplit : rest.take t = rest.take 64 ++ (rest.take t).drop 64 := by
+        have := List.take_append_drop 64 (rest.take t)
+        rw [List.take_take, Nat.min_eq_left h64] at this
+        exact this.symm
+      rw [runL, next_start i0 r h0 hreq hb hd, hsplit, runL_append,
+        runL_busy (rest.take 64) _ (hrt 64) rfl rfl
+          (by simp [loaded]; omega)
+          (by intro h; have := congrArg List.length h
+              simp only [List.length_take, List.length_nil] at this; omega)]
+      have hl : (rest.take 64).length = 64 := by simp; omega
+      rw [hl]
+      exact runL_hold i0 _ (fun i hi => ⟨hrt t i (List.mem_of_mem_drop hi), hhold i hi⟩)
+    refine ⟨hfin, by rw [hfin]; rfl, fun i => ?_⟩
+    rw [hfin, comb_y i i0, final_y]
+
+/-- info: 'DivTick.contract' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms contract
 
 /-- info: 'DivTick.riscvDiv_divides' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms riscvDiv_divides

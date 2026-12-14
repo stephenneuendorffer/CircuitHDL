@@ -148,7 +148,8 @@ pins the width-error messages, and `#guard` forces evaluation of the simulations
                                 input and register value
 - `CircuitHdlTest.Riscv.DivCorrect` -- the divider computing RISC-V's four division operations
                                 for every operand pair, sixty-five ticks after a request, by the
-                                kernel
+                                kernel; and the contract a core relies on, with every input but
+                                the starting one free
 - `CircuitHdlTest.Riscv.Hazard` -- the pipeline's hazard policy over every case it can
                                 distinguish, and the bent twins each control is built from
 - `CircuitHdlTest.Riscv.Pipelined` -- the five-stage core compared at *retirement* rather than

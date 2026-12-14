@@ -2258,6 +2258,13 @@ twice, against an import floor of 7.6 s and 7.5 s.
   fail `next_busy` and `next_last`, `shortCount` fails `next_start`. `riscvDivBent .ok` through
   the same harness proves everything.
 
+**`contract` is what a core can rely on**, and `riscvDiv_divides` is not: the latter holds the
+inputs still for sixty-five ticks, where a pipeline goes on presenting whatever reaches EX. Over
+an arbitrary list of input vectors with `rst` low, only the starting vector reaches the answer;
+`done` rises after sixty-four further ticks and holds, with `y = spec i0`, until `take`. The
+inductions are over the list (`runL_mid`, `runL_busy`, `runL_hold`), and `comb_y` -- `y` reads
+registers alone -- is what lets the answer be stated whatever the current inputs are.
+
 The account below is of the first route, over `DivOn`, which stopped one lemma short: that a
 state satisfying `DivOn` still satisfies it after a tick, with the registers advanced by
 `hwStep`. Three attempts cost about half an hour of elaboration between them.
